@@ -14,13 +14,11 @@ external_components:
 # Enable logging
 logger:
 
-# Enable Home Assistant API
+# Enable Home Assistant API; add your own encryption key from the ESPHome dashboard
 api:
-  encryption:
-    key: "XXX"
 
 ota:
-  password: "XXX"
+  platform: esphome
 
 wifi:
   ssid: !secret wifi_ssid
@@ -28,13 +26,17 @@ wifi:
 
   # Enable fallback hotspot (captive portal) in case wifi connection fails
   ap:
-    ssid: "XXX"
-    password: "XXX"
+    ssid: "M5StackCore2 Fallback"
+    password: !secret ap_password
 
 captive_portal:
 
 web_server:
-  port: 80
+
+# The 320x240 frame buffer of the display does not fit into internal RAM
+psram:
+  mode: quad
+  speed: 80mhz
 
 spi:
   clk_pin: GPIO18
@@ -45,10 +47,11 @@ i2c:
   - id: bus_a
     sda: GPIO21
     scl: GPIO22
-    scan: True
+    scan: true
 
 sensor:
   - platform: axp2101
+    id: axp
     model: M5CORE2
     address: 0x34
     i2c_id: bus_a
@@ -68,15 +71,40 @@ sensor:
     accel_y:
       name: "Accel Y"
     accel_z:
-      name: "Accel z"
+      name: "Accel Z"
     gyro_x:
       name: "Gyro X"
     gyro_y:
       name: "Gyro Y"
     gyro_z:
-      name: "Gyro z"
+      name: "Gyro Z"
     temperature:
       name: "Temperature"
+
+switch:
+  # Both are switched off at boot (a powered amplifier without a signal hisses);
+  # restore_mode: ALWAYS_ON keeps the amplifier powered.
+  - platform: axp2101
+    id: speaker_amp
+    name: "Speaker Enable"
+    rail: ALDO3
+  - platform: axp2101
+    name: "Vibration Motor"
+    rail: DLDO1
+    entity_category: config
+
+output:
+  # Dims the display through the BLDO1 regulator, the AXP2101 has no PWM.
+  - platform: axp2101
+    id: axp_backlight
+
+light:
+  - platform: monochromatic
+    name: "Backlight"
+    output: axp_backlight
+    # Without this the default gamma 2.8 makes low brightness nearly dark.
+    gamma_correct: 1.0
+    restore_mode: RESTORE_DEFAULT_ON
 
 touchscreen:
   - platform: ft63x6
@@ -119,5 +147,8 @@ display:
     dimensions: 320x240
     cs_pin: GPIO5
     dc_pin: GPIO15
+    update_interval: 10s
+    # set to false if the colours look inverted
+    invert_colors: true
     lambda: |-
       it.print(0, 0, id(roboto), "Hello World");

@@ -1,10 +1,15 @@
-#ifndef __AXP2101_H__
-#define __AXP2101_H__
+#pragma once
 
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/i2c/i2c.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/core/component.h"
+#include "esphome/core/defines.h"
+#include "esphome/core/helpers.h"
+
+#ifdef USE_SWITCH
+#include "esphome/components/switch/switch.h"
+#endif
 
 #define XPOWERS_CHIP_AXP2101
 #include "XPowersLib.h"
@@ -16,27 +21,48 @@ enum AXP2101Model {
   AXP2101_M5CORE2,
 };
 
-#define SLEEP_MSEC(us) (((uint64_t)us) * 1000L)
-#define SLEEP_SEC(us)  (((uint64_t)us) * 1000000L)
-#define SLEEP_MIN(us)  (((uint64_t)us) * 60L * 1000000L)
-#define SLEEP_HR(us)   (((uint64_t)us) * 60L * 60L * 1000000L)
+enum AXP2101Rail {
+  AXP2101_RAIL_DCDC1,
+  AXP2101_RAIL_DCDC2,
+  AXP2101_RAIL_DCDC3,
+  AXP2101_RAIL_DCDC4,
+  AXP2101_RAIL_DCDC5,
+  AXP2101_RAIL_ALDO1,
+  AXP2101_RAIL_ALDO2,
+  AXP2101_RAIL_ALDO3,
+  AXP2101_RAIL_ALDO4,
+  AXP2101_RAIL_BLDO1,
+  AXP2101_RAIL_BLDO2,
+  AXP2101_RAIL_DLDO1,
+  AXP2101_RAIL_DLDO2,
+  AXP2101_RAIL_CPUSLDO,
+  AXP2101_RAIL_VRTC,
+};
 
-#define CURRENT_100MA  (0b0000)
-#define CURRENT_190MA  (0b0001)
-#define CURRENT_280MA  (0b0010)
-#define CURRENT_360MA  (0b0011)
-#define CURRENT_450MA  (0b0100)
-#define CURRENT_550MA  (0b0101)
-#define CURRENT_630MA  (0b0110)
-#define CURRENT_700MA  (0b0111)
+const char *rail_to_str(AXP2101Rail rail);
 
 class AXP2101Component : public PollingComponent, public i2c::I2CDevice {
 public:
   void set_batteryvoltage_sensor(sensor::Sensor *batteryvoltage_sensor) { batteryvoltage_sensor_ = batteryvoltage_sensor; }
   void set_batterylevel_sensor(sensor::Sensor *batterylevel_sensor) { batterylevel_sensor_ = batterylevel_sensor; }
   void set_batterycharging_bsensor(binary_sensor::BinarySensor *batterycharging_bsensor) { batterycharging_bsensor_ = batterycharging_bsensor; }
-  void set_brightness(float brightness) { brightness_ = brightness; }
   void set_model(AXP2101Model model) { this->model_ = model; }
+
+  /// Backlight brightness 0.0 (off) to 1.0; safe to call before setup.
+  void set_brightness(float brightness) {
+    this->brightness_ = clamp(brightness, 0.0f, 1.0f);
+    this->apply_brightness_();
+  }
+  float get_brightness() const { return this->brightness_; }
+
+  bool set_rail_state(AXP2101Rail rail, bool state);
+  bool get_rail_state(AXP2101Rail rail);
+  bool set_rail_voltage(AXP2101Rail rail, uint16_t millivolts);
+
+#ifdef USE_SWITCH
+  /// Attach a switch to a power output; a non-zero voltage_mv is programmed at setup.
+  void register_rail_switch(AXP2101Rail rail, switch_::Switch *sw, uint16_t voltage_mv);
+#endif
 
   // ========== INTERNAL METHODS ==========
   // (In most use cases you won't need these)
@@ -49,19 +75,25 @@ private:
     static std::string GetStartupReason();
 
 protected:
-    sensor::Sensor *batteryvoltage_sensor_;
-    sensor::Sensor *batterylevel_sensor_;
-    binary_sensor::BinarySensor *batterycharging_bsensor_;
+    void apply_brightness_();
+
+#ifdef USE_SWITCH
+    struct RailSwitch {
+      AXP2101Rail rail;
+      switch_::Switch *sw;
+      uint16_t voltage_mv;
+    };
+    std::vector<RailSwitch> rail_switches_;
+#endif
+
+    sensor::Sensor *batteryvoltage_sensor_{nullptr};
+    sensor::Sensor *batterylevel_sensor_{nullptr};
+    binary_sensor::BinarySensor *batterycharging_bsensor_{nullptr};
     float brightness_{1.0f};
-    float curr_brightness_{-1.0f};
-    AXP2101Model model_;
+    int16_t curr_backlight_mv_{-1};
+    AXP2101Model model_{AXP2101_M5CORE2};
+    bool pmu_ready_{false};
 
-    /** M5Stack Core2 Values
-     * LDO2: ILI9342C PWR (Display)
-     * LD03: Vibration Motor
-     */
-
-    void  UpdateBrightness();
     bool  GetBatState();
     uint8_t  GetBatData();
 
@@ -85,7 +117,7 @@ protected:
     uint16_t GetVapsData(void) __attribute__((deprecated));
     uint8_t GetBtnPress(void);
 
-      // -- sleep
+    // -- sleep
     void SetSleep(void);
     void DeepSleep(uint64_t time_in_us = 0);
     void LightSleep(uint64_t time_in_us = 0);
@@ -122,7 +154,5 @@ protected:
     void ReadBuff( uint8_t Addr , uint8_t Size , uint8_t *Buff );
 };
 
-}
-}
-
-#endif
+}  // namespace axp2101
+}  // namespace esphome

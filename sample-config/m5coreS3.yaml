@@ -3,7 +3,7 @@ esphome:
   friendly_name: M5Stack CoreS3
 
 esp32:
-  board: esp32-s3-devkitc-1
+  board: m5stack-cores3
   framework:
     type: arduino
 
@@ -14,13 +14,11 @@ external_components:
 # Enable logging
 logger:
 
-# Enable Home Assistant API
+# Enable Home Assistant API; add your own encryption key from the ESPHome dashboard
 api:
-  encryption:
-    key: "XXX"
 
 ota:
-  password: "XXX"
+  platform: esphome
 
 wifi:
   ssid: !secret wifi_ssid
@@ -28,14 +26,15 @@ wifi:
 
   # Enable fallback hotspot (captive portal) in case wifi connection fails
   ap:
-    ssid: "XXX"
-    password: "XXX"
+    ssid: "M5StackCoreS3 Fallback"
+    password: !secret ap_password
 
 captive_portal:
 
 web_server:
-  port: 80
 
+# The SPI pins, the display and the touch button regions below are taken from the
+# Core2 and have not been verified on a CoreS3, check the schematic before using.
 spi:
   clk_pin: GPIO36
   mosi_pin: GPIO37
@@ -45,10 +44,13 @@ i2c:
   - id: bus_a
     sda: GPIO12
     scl: GPIO11
-    scan: True
+    scan: true
 
 sensor:
+  # M5CORE2 is the only register profile so far and has not been verified on a
+  # CoreS3.
   - platform: axp2101
+    id: axp
     model: M5CORE2
     address: 0x34
     i2c_id: bus_a
@@ -102,6 +104,9 @@ display:
     dimensions: 320x240
     cs_pin: GPIO5
     dc_pin: GPIO15
+    update_interval: 10s
+    # set to false if the colours look inverted
+    invert_colors: true
     lambda: |-
       it.print(0, 0, id(roboto), "Hello World");
       
