@@ -31,14 +31,17 @@ wifi:
 
 captive_portal:
 
-web_server:
+# The 320x240 frame buffer of the display does not fit into internal RAM
+psram:
+  mode: quad
+  speed: 80MHz
 
-# The SPI pins, the display and the touch button regions below are taken from the
-# Core2 and have not been verified on a CoreS3, check the schematic before using.
+# Pins from the CoreS3 schematic; this config has not been run on a CoreS3.
+# No miso_pin: GPIO35 is the shared MISO/SD line and doubles as the DC pin of
+# the display, so only the SD card would need it.
 spi:
   clk_pin: GPIO36
   mosi_pin: GPIO37
-  miso_pin: GPIO35
 
 i2c:
   - id: bus_a
@@ -47,15 +50,14 @@ i2c:
     scan: true
 
 sensor:
-  # M5CORE2 is the only register profile so far and has not been verified on a
-  # CoreS3.
+  # The battery calibration of model M5CORE2 is the only one available and has
+  # not been checked against a CoreS3 battery.
   - platform: axp2101
     id: axp
     model: M5CORE2
     address: 0x34
     i2c_id: bus_a
     update_interval: 30s
-    brightness: 75%
     battery_voltage:
       name: "Battery Voltage"
     battery_level:
@@ -63,9 +65,25 @@ sensor:
     battery_charging:
       name: "Battery Charging"
 
+# The backlight has no GPIO, it hangs off the BLDO1 regulator of the AXP2101
+output:
+  - platform: axp2101
+    id: axp_backlight
+
+light:
+  - platform: monochromatic
+    name: "Backlight"
+    output: axp_backlight
+    # the brightness is set by programming a regulator voltage, so the default
+    # gamma 2.8 would make low brightness nearly dark
+    gamma_correct: 1.0
+    restore_mode: RESTORE_DEFAULT_ON
+
 touchscreen:
-  - platform: ft63x6
+  - platform: ft5x06
     i2c_id: bus_a
+    address: 0x38
+    interrupt_pin: GPIO21
     on_touch:
       - logger.log:
           format: Touch %d at (%d, %d)
@@ -99,11 +117,12 @@ font:
     size: 24
 
 display:
-  - platform: ili9xxx
-    model: M5STACK
+  - platform: mipi_spi
+    model: ILI9342
     dimensions: 320x240
-    cs_pin: GPIO5
-    dc_pin: GPIO15
+    cs_pin: GPIO3
+    dc_pin: GPIO35
+    data_rate: 40MHz
     update_interval: 10s
     # set to false if the colours look inverted
     invert_colors: true

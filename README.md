@@ -14,7 +14,7 @@ external_components:
     components: [axp2101]
 ```
 
-Ready-made configurations for the Core2 V1.1 and the CoreS3 are in [`sample-config`](sample-config); they expect `wifi_ssid`, `wifi_password` and `ap_password` in `secrets.yaml`.
+Ready-made configurations are in [`sample-config`](sample-config): `m5core2.yaml` for the Core2 V1.1, `m5coreS3.yaml` for the CoreS3 and `m5core2-voice-assistant.yaml`, a wake word voice assistant with the Casita display of the [official examples](https://github.com/esphome/wake-word-voice-assistants). They expect `wifi_ssid`, `wifi_password` and `ap_password` in `secrets.yaml`, the voice assistant also `api_key`.
 
 ## Battery sensors
 
@@ -78,7 +78,7 @@ The `brightness` option of the sensor platform does the same thing without a `li
 
 ## Display
 
-The 320×240 frame buffer does not fit into internal RAM, so enable the PSRAM of the Core2 V1.1. ESPHome warns that `ili9xxx` is deprecated; its replacement `mipi_spi` does not have a Core2 model yet.
+The 320×240 frame buffer does not fit into internal RAM, so enable the PSRAM; the `M5CORE2` display model asks for it as well and brings the pins, the colour inversion and the size with it.
 
 ```yaml
 psram:
@@ -86,15 +86,13 @@ psram:
   speed: 80mhz
 
 display:
-  - platform: ili9xxx
-    model: M5STACK
-    dimensions: 320x240
-    cs_pin: GPIO5
-    dc_pin: GPIO15
-    invert_colors: true
+  - platform: mipi_spi
+    model: M5CORE2
+    update_interval: 10s
 ```
 
 ## Notes
 
+* ESPHome warns that GPIO5 and GPIO15 are strapping pins on the Core2 V1.1 and GPIO3 on the CoreS3; those are the display pins M5Stack wired, the warnings can be ignored.
 * All PMIC register access goes through the ESPHome I²C device, so `address` and `i2c_id` (including multiplexed buses) are honoured.
 * Only one AXP2101 per node (XPowersLib keeps a single device instance). The PMIC watchdog stays disabled and no PMIC interrupt sources are enabled.

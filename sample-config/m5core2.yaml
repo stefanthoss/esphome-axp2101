@@ -31,8 +31,6 @@ wifi:
 
 captive_portal:
 
-web_server:
-
 # The 320x240 frame buffer of the display does not fit into internal RAM
 psram:
   mode: quad
@@ -56,7 +54,6 @@ sensor:
     address: 0x34
     i2c_id: bus_a
     update_interval: 30s
-    brightness: 75%
     battery_voltage:
       name: "Battery Voltage"
     battery_level:
@@ -142,13 +139,9 @@ font:
     size: 24
 
 display:
-  - platform: ili9xxx
-    model: M5STACK
-    dimensions: 320x240
-    cs_pin: GPIO5
-    dc_pin: GPIO15
+  - platform: mipi_spi
+    # the pins, the colour inversion and the size come with this model
+    model: M5CORE2
     update_interval: 10s
-    # set to false if the colours look inverted
-    invert_colors: true
     lambda: |-
       it.print(0, 0, id(roboto), "Hello World");
