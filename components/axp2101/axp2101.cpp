@@ -3,38 +3,180 @@
 #include "esphome/core/log.h"
 #include <Esp.h>
 
-#ifndef CONFIG_PMU_SDA
-#define CONFIG_PMU_SDA 21
-#endif
-
-#ifndef CONFIG_PMU_SCL
-#define CONFIG_PMU_SCL 22
-#endif
-
-#ifndef CONFIG_PMU_IRQ
-#define CONFIG_PMU_IRQ 35
-#endif
-
-bool  pmu_flag = 0;
-XPowersPMU PMU;
-
-const uint8_t i2c_sda = CONFIG_PMU_SDA;
-const uint8_t i2c_scl = CONFIG_PMU_SCL;
-const uint8_t pmu_irq_pin = CONFIG_PMU_IRQ;
-
-void setFlag(void)
-{
-    pmu_flag = true;
-}
-
 namespace esphome {
 namespace axp2101 {
 
 static const char *TAG = "axp2101.sensor";
 
+static i2c::I2CDevice *pmu_i2c_device = nullptr;
+
+// Go through the ESPHome I2C device so the configured bus and address are honoured
+static int pmu_read_reg(uint8_t, uint8_t reg, uint8_t *data, uint8_t len) {
+  if (pmu_i2c_device == nullptr) {
+    return -1;
+  }
+  return pmu_i2c_device->read_bytes(reg, data, len) ? 0 : -1;
+}
+
+static int pmu_write_reg(uint8_t, uint8_t reg, uint8_t *data, uint8_t len) {
+  if (pmu_i2c_device == nullptr) {
+    return -1;
+  }
+  if (len == 1) {
+    return pmu_i2c_device->write_byte(reg, data[0]) ? 0 : -1;
+  }
+  return pmu_i2c_device->write_bytes(reg, data, len) ? 0 : -1;
+}
+
+static XPowersPMU PMU(AXP2101_SLAVE_ADDRESS, pmu_read_reg, pmu_write_reg);
+
+const char *rail_to_str(AXP2101Rail rail) {
+  switch (rail) {
+    case AXP2101_RAIL_DCDC1:
+      return "DCDC1";
+    case AXP2101_RAIL_DCDC2:
+      return "DCDC2";
+    case AXP2101_RAIL_DCDC3:
+      return "DCDC3";
+    case AXP2101_RAIL_DCDC4:
+      return "DCDC4";
+    case AXP2101_RAIL_DCDC5:
+      return "DCDC5";
+    case AXP2101_RAIL_ALDO1:
+      return "ALDO1";
+    case AXP2101_RAIL_ALDO2:
+      return "ALDO2";
+    case AXP2101_RAIL_ALDO3:
+      return "ALDO3";
+    case AXP2101_RAIL_ALDO4:
+      return "ALDO4";
+    case AXP2101_RAIL_BLDO1:
+      return "BLDO1";
+    case AXP2101_RAIL_BLDO2:
+      return "BLDO2";
+    case AXP2101_RAIL_DLDO1:
+      return "DLDO1";
+    case AXP2101_RAIL_DLDO2:
+      return "DLDO2";
+    case AXP2101_RAIL_CPUSLDO:
+      return "CPUSLDO";
+    case AXP2101_RAIL_VRTC:
+      return "VRTC";
+  }
+  return "UNKNOWN";
+}
+
+// XPowersLib's generic channel API is protected, so map each rail onto its per-output methods.
+#define AXP2101_RAIL_ON_OFF(rail, on, off) \
+  case rail: \
+    ok = state ? PMU.on() : PMU.off(); \
+    break;
+
+#ifdef USE_SWITCH
+void AXP2101Component::register_rail_switch(AXP2101Rail rail, switch_::Switch *sw, uint16_t voltage_mv) {
+    this->rail_switches_.push_back({rail, sw, voltage_mv});
+}
+#endif
+
+bool AXP2101Component::set_rail_state(AXP2101Rail rail, bool state) {
+  bool ok = false;
+  switch (rail) {
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC1, enableDC1, disableDC1)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC2, enableDC2, disableDC2)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC3, enableDC3, disableDC3)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC4, enableDC4, disableDC4)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC5, enableDC5, disableDC5)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_ALDO1, enableALDO1, disableALDO1)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_ALDO2, enableALDO2, disableALDO2)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_ALDO3, enableALDO3, disableALDO3)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_ALDO4, enableALDO4, disableALDO4)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_BLDO1, enableBLDO1, disableBLDO1)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_BLDO2, enableBLDO2, disableBLDO2)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DLDO1, enableDLDO1, disableDLDO1)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DLDO2, enableDLDO2, disableDLDO2)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_CPUSLDO, enableCPUSLDO, disableCPUSLDO)
+    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_VRTC, enableButtonBatteryCharge, disableButtonBatteryCharge)
+  }
+#undef AXP2101_RAIL_ON_OFF
+
+  if (!ok) {
+    ESP_LOGW(TAG, "Failed to %s rail %s", state ? "enable" : "disable", rail_to_str(rail));
+  }
+  return ok;
+}
+
+#define AXP2101_RAIL_STATE(rail, query) \
+  case rail: \
+    return PMU.query();
+
+bool AXP2101Component::get_rail_state(AXP2101Rail rail) {
+  switch (rail) {
+    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC1, isEnableDC1)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC2, isEnableDC2)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC3, isEnableDC3)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC4, isEnableDC4)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC5, isEnableDC5)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_ALDO1, isEnableALDO1)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_ALDO2, isEnableALDO2)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_ALDO3, isEnableALDO3)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_ALDO4, isEnableALDO4)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_BLDO1, isEnableBLDO1)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_BLDO2, isEnableBLDO2)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_DLDO1, isEnableDLDO1)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_DLDO2, isEnableDLDO2)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_CPUSLDO, isEnableCPUSLDO)
+    AXP2101_RAIL_STATE(AXP2101_RAIL_VRTC, isEnableButtonBatteryCharge)
+  }
+#undef AXP2101_RAIL_STATE
+
+  return false;
+}
+
+#define AXP2101_RAIL_VOLTAGE(rail, set) \
+  case rail: \
+    ok = PMU.set(millivolts); \
+    break;
+
+bool AXP2101Component::set_rail_voltage(AXP2101Rail rail, uint16_t millivolts) {
+  bool ok = false;
+  switch (rail) {
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC1, setDC1Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC2, setDC2Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC3, setDC3Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC4, setDC4Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC5, setDC5Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_ALDO1, setALDO1Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_ALDO2, setALDO2Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_ALDO3, setALDO3Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_ALDO4, setALDO4Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_BLDO1, setBLDO1Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_BLDO2, setBLDO2Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DLDO1, setDLDO1Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DLDO2, setDLDO2Voltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_CPUSLDO, setCPUSLDOVoltage)
+    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_VRTC, setButtonBatteryChargeVoltage)
+  }
+#undef AXP2101_RAIL_VOLTAGE
+
+  if (!ok) {
+    ESP_LOGW(TAG, "Failed to set %s to %u mV", rail_to_str(rail), millivolts);
+  }
+  return ok;
+}
+
 void AXP2101Component::setup()
 {
-    ESP_LOGCONFIG(TAG, "getID:0x%x", PMU.getChipID());
+    pmu_i2c_device = this;
+
+    const uint8_t chip_id = PMU.getChipID();
+    if (chip_id != XPOWERS_AXP2101_CHIP_ID) {
+        ESP_LOGE(TAG, "No AXP2101 at address 0x%02X (chip ID 0x%02X, expected 0x%02X)",
+                 this->get_i2c_address(), chip_id, XPOWERS_AXP2101_CHIP_ID);
+        this->mark_failed();
+        return;
+    }
+    ESP_LOGCONFIG(TAG, "AXP2101 found (chip ID 0x%02X)", chip_id);
+    ESP_LOGCONFIG(TAG, "Startup reason: %s", GetStartupReason().c_str());
 
     // Set the minimum common working voltage of the PMU VBUS input,
     // below this value will turn off the PMU
@@ -96,7 +238,7 @@ void AXP2101Component::setup()
 
     //ALDO3 IMAX=300mA
     //500~3500mV, 100mV/step,31steps
-    // PMU.setALDO3Voltage(3300);
+    PMU.setALDO3Voltage(3300);
 
     //ALDO4 IMAX=300mA
     //500~3500mV, 100mV/step,31steps
@@ -116,7 +258,7 @@ void AXP2101Component::setup()
 
     //DLDO1 IMAX=300mA
     //500~3400mV, 100mV/step,29steps
-    // PMU.setDLDO1Voltage(3300);
+    PMU.setDLDO1Voltage(3300);
 
     //DLDO2 IMAX=300mA
     //500~1400mV, 50mV/step,2steps
@@ -138,6 +280,10 @@ void AXP2101Component::setup()
     // PMU.enableDLDO1(); // This is the vibration motor
     // PMU.enableDLDO2();
 
+    // The PMIC keeps its outputs across a restart and a powered Core2 V1.1
+    // amplifier hisses, so park these; registered switches drive them next.
+    PMU.disableALDO3();
+    PMU.disableDLDO1();
 
     ESP_LOGCONFIG(TAG, "DC1  : %s   Voltage:%u mV",  PMU.isEnableDC1()  ? "+" : "-", PMU.getDC1Voltage());
     ESP_LOGCONFIG(TAG, "DC2  : %s   Voltage:%u mV",  PMU.isEnableDC2()  ? "+" : "-", PMU.getDC2Voltage());
@@ -193,34 +339,6 @@ void AXP2101Component::setup()
         break;
     }
 
-    bool en;
-
-    // DCDC 120%(130%) high voltage turn off PMIC function
-    en = PMU.getDCHighVoltagePowerDownEn();
-    ESP_LOGCONFIG(TAG, "getDCHighVoltagePowerDownEn: %s", en ? "ENABLE" : "DISABLE");
-    // DCDC1 85% low voltage turn off PMIC function
-    en = PMU.getDC1LowVoltagePowerDownEn();
-    ESP_LOGCONFIG(TAG, "getDC1LowVoltagePowerDownEn: %s", en ? "ENABLE" : "DISABLE");
-    // DCDC2 85% low voltage turn off PMIC function
-    en = PMU.getDC2LowVoltagePowerDownEn();
-    ESP_LOGCONFIG(TAG, "getDC2LowVoltagePowerDownEn: %s", en ? "ENABLE" : "DISABLE");
-    // DCDC3 85% low voltage turn off PMIC function
-    en = PMU.getDC3LowVoltagePowerDownEn();
-    ESP_LOGCONFIG(TAG, "getDC3LowVoltagePowerDownEn: %s", en ? "ENABLE" : "DISABLE");
-    // DCDC4 85% low voltage turn off PMIC function
-    en = PMU.getDC4LowVoltagePowerDownEn();
-    ESP_LOGCONFIG(TAG, "getDC4LowVoltagePowerDownEn: %s", en ? "ENABLE" : "DISABLE");
-    // DCDC5 85% low voltage turn off PMIC function
-    en = PMU.getDC5LowVoltagePowerDownEn();
-    ESP_LOGCONFIG(TAG, "getDC5LowVoltagePowerDownEn: %s", en ? "ENABLE" : "DISABLE");
-
-    // PMU.setDCHighVoltagePowerDown(true);
-    // PMU.setDC1LowVoltagePowerDown(true);
-    // PMU.setDC2LowVoltagePowerDown(true);
-    // PMU.setDC3LowVoltagePowerDown(true);
-    // PMU.setDC4LowVoltagePowerDown(true);
-    // PMU.setDC5LowVoltagePowerDown(true);
-
     // It is necessary to disable the detection function of the TS pin on the board
     // without the battery temperature detection function, otherwise it will cause abnormal charging
     PMU.disableTSPinMeasure();
@@ -245,23 +363,9 @@ void AXP2101Component::setup()
     PMU.setChargingLedMode(XPOWERS_CHG_LED_OFF);
 
 
-    // Force add pull-up
-    pinMode(pmu_irq_pin, INPUT_PULLUP);
-    attachInterrupt(pmu_irq_pin, setFlag, FALLING);
-
-
-    // Disable all interrupts
+    // Nothing consumes PMIC interrupts; leave the IRQ pin deasserted.
     PMU.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
-    // Clear all interrupt flags
     PMU.clearIrqStatus();
-    // Enable the required interrupt function
-    PMU.enableIRQ(
-        XPOWERS_AXP2101_BAT_INSERT_IRQ    | XPOWERS_AXP2101_BAT_REMOVE_IRQ      |   //BATTERY
-        XPOWERS_AXP2101_VBUS_INSERT_IRQ   | XPOWERS_AXP2101_VBUS_REMOVE_IRQ     |   //VBUS
-        XPOWERS_AXP2101_PKEY_SHORT_IRQ    | XPOWERS_AXP2101_PKEY_LONG_IRQ       |   //POWER KEY
-        XPOWERS_AXP2101_BAT_CHG_DONE_IRQ  | XPOWERS_AXP2101_BAT_CHG_START_IRQ       //CHARGE
-        // XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ   |   //POWER KEY
-    );
 
     // Set the precharge charging current
     PMU.setPrechargeCurr(XPOWERS_AXP2101_PRECHARGE_50MA);
@@ -273,25 +377,34 @@ void AXP2101Component::setup()
     // Set charge cut-off voltage
     PMU.setChargeTargetVoltage(XPOWERS_AXP2101_CHG_VOL_4V1);
 
-    // Set the watchdog trigger event type
-    PMU.setWatchdogConfig(XPOWERS_AXP2101_WDT_IRQ_TO_PIN);
-    // Set watchdog timeout
-    PMU.setWatchdogTimeout(XPOWERS_AXP2101_WDT_TIMEOUT_4S);
-    // Enable watchdog to trigger interrupt event
-    PMU.enableWatchdog();
-
-    // PMU.disableWatchdog();
+    // Left disabled, nothing feeds it.
+    PMU.disableWatchdog();
 
     // Enable Button Battery charge
     PMU.enableButtonBatteryCharge();
 
     // Set Button Battery charge voltage
     PMU.setButtonBatteryChargeVoltage(3300);
+
+    this->pmu_ready_ = true;
+    this->apply_brightness_();
+
+#ifdef USE_SWITCH
+    for (auto &entry : this->rail_switches_) {
+        if (entry.voltage_mv != 0) {
+            this->set_rail_voltage(entry.rail, entry.voltage_mv);
+        }
+        // Restore mode decides, otherwise show what the PMIC came up with.
+        entry.sw->restore(this->get_rail_state(entry.rail));
+    }
+#endif
 }
 
 void AXP2101Component::dump_config() {
   ESP_LOGCONFIG(TAG, "AXP2101:");
   LOG_I2C_DEVICE(this);
+  ESP_LOGCONFIG(TAG, "  Model: %s", this->model_ == AXP2101_M5CORE2 ? "M5CORE2" : "UNKNOWN");
+  ESP_LOGCONFIG(TAG, "  Brightness: %.0f%%", 100.0f * this->brightness_);
   LOG_SENSOR("  ", "Battery Voltage", this->batteryvoltage_sensor_);
   LOG_SENSOR("  ", "Battery Level", this->batterylevel_sensor_);
   LOG_BINARY_SENSOR("  ", "Battery Charging", this->batterycharging_bsensor_);
@@ -301,26 +414,28 @@ float AXP2101Component::get_setup_priority() const { return setup_priority::DATA
 
 void AXP2101Component::update() {
 
-    if (this->batterylevel_sensor_ != nullptr) {
-      float vbat = PMU.getBattVoltage();
+    if (this->batteryvoltage_sensor_ != nullptr || this->batterylevel_sensor_ != nullptr) {
+      const float vbat = PMU.getBattVoltage();
       ESP_LOGD(TAG, "Got Battery Voltage=%f", vbat);
-      this->batteryvoltage_sensor_->publish_state(vbat / 1000.);
 
-      // The battery percentage may be inaccurate at first use, the PMU will automatically
-      // learn the battery curve and will automatically calibrate the battery percentage
-      // after a charge and discharge cycle
-      float batterylevel;
-      if (PMU.isBatteryConnect()) {
-        batterylevel = PMU.getBatteryPercent();
-      } else {
-        batterylevel = 100.0 * ((vbat - 3.0) / (4.1 - 3.0));
+      if (this->batteryvoltage_sensor_ != nullptr) {
+        this->batteryvoltage_sensor_->publish_state(vbat / 1000.);
       }
 
-      ESP_LOGD(TAG, "Got Battery Level=%f", batterylevel);
-      if (batterylevel > 100.) {
-        batterylevel = 100;
+      if (this->batterylevel_sensor_ != nullptr) {
+        // The PMU learns the battery curve and calibrates the percentage after
+        // a charge and discharge cycle, so early readings can be off
+        float batterylevel;
+        if (PMU.isBatteryConnect()) {
+          batterylevel = PMU.getBatteryPercent();
+        } else {
+          batterylevel = 100.0 * ((vbat - 3.0) / (4.1 - 3.0));
+        }
+
+        batterylevel = clamp(batterylevel, 0.0f, 100.0f);
+        ESP_LOGD(TAG, "Got Battery Level=%f", batterylevel);
+        this->batterylevel_sensor_->publish_state(batterylevel);
       }
-      this->batterylevel_sensor_->publish_state(batterylevel);
     }
 
     if (this->batterycharging_bsensor_ != nullptr) {
@@ -330,7 +445,7 @@ void AXP2101Component::update() {
       this->batterycharging_bsensor_->publish_state(vcharging);
     }
 
-    UpdateBrightness();
+    this->apply_brightness_();
 }
 
 void AXP2101Component::Write1Byte( uint8_t Addr ,  uint8_t Data )
@@ -407,29 +522,46 @@ void AXP2101Component::ReadBuff( uint8_t Addr , uint8_t Size , uint8_t *Buff )
     this->read_bytes(Addr, Buff, Size);
 }
 
-void AXP2101Component::UpdateBrightness()
+void AXP2101Component::apply_brightness_()
 {
-    if (brightness_ == curr_brightness_)
+    if (!this->pmu_ready_)
     {
         return;
     }
 
-    ESP_LOGD(TAG, "Brightness=%f (Curr: %f)", brightness_, curr_brightness_);
-    curr_brightness_ = brightness_;
-
-    const uint8_t c_min = 7;
-    const uint8_t c_max = 12;
-    auto ubri = c_min + static_cast<uint8_t>(brightness_ * (c_max - c_min));
-
-    if (ubri > c_max)
-    {
-        ubri = c_max;
-    }
     switch (this->model_) {
       case AXP2101_M5CORE2:
       {
-        uint8_t buf = Read8bit( 0x27 );
-        Write1Byte( 0x27 , ((buf & 0x80) | (ubri << 3)) );
+        // No PWM output on the AXP2101: dim by programming the BLDO1 voltage
+        const uint16_t c_min_mv = 1800;
+        const uint16_t c_max_mv = 3300;
+        int16_t millivolts = -1;
+        if (this->brightness_ > 0.0f)
+        {
+          millivolts = c_min_mv + static_cast<uint16_t>(this->brightness_ * (c_max_mv - c_min_mv));
+          millivolts = (millivolts / 100) * 100;
+        }
+
+        // Light transitions call this constantly, skip unchanged settings.
+        if (millivolts == this->curr_backlight_mv_)
+        {
+          return;
+        }
+        this->curr_backlight_mv_ = millivolts;
+
+        if (millivolts < 0)
+        {
+            ESP_LOGD(TAG, "Backlight off");
+            PMU.disableBLDO1();
+            break;
+        }
+
+        ESP_LOGD(TAG, "Backlight brightness=%.0f%% -> BLDO1 %d mV", this->brightness_ * 100.0f, millivolts);
+        if (!PMU.setBLDO1Voltage(millivolts))
+        {
+            ESP_LOGW(TAG, "Failed to set backlight voltage to %d mV", millivolts);
+        }
+        PMU.enableBLDO1();
         break;
       }
     }
@@ -437,7 +569,7 @@ void AXP2101Component::UpdateBrightness()
 
 bool AXP2101Component::GetBatState()
 {
-    if( Read8bit(0x01) | 0x20 )
+    if( Read8bit(0x01) & 0x20 )
         return true;
     else
         return false;
@@ -778,8 +910,6 @@ std::string AXP2101Component::GetStartupReason() {
   esp_reset_reason_t reset_reason = ::esp_reset_reason();
   if (reset_reason == ESP_RST_DEEPSLEEP) {
     esp_sleep_source_t wake_reason = esp_sleep_get_wakeup_cause();
-    if (wake_reason == ESP_SLEEP_WAKEUP_EXT0)
-      return "ESP_SLEEP_WAKEUP_EXT0";
     if (wake_reason == ESP_SLEEP_WAKEUP_EXT0)
       return "ESP_SLEEP_WAKEUP_EXT0";
     if (wake_reason == ESP_SLEEP_WAKEUP_EXT1)
