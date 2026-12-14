@@ -11,9 +11,6 @@
 #include "esphome/components/switch/switch.h"
 #endif
 
-#define XPOWERS_CHIP_AXP2101
-#include "XPowersLib.h"
-
 namespace esphome {
 namespace axp2101 {
 
@@ -41,11 +38,20 @@ enum AXP2101Rail {
 
 const char *rail_to_str(AXP2101Rail rail);
 
+/**
+ * AXP2101 system PMIC, talked to directly over I2C.
+ */
 class AXP2101Component : public PollingComponent, public i2c::I2CDevice {
 public:
-  void set_batteryvoltage_sensor(sensor::Sensor *batteryvoltage_sensor) { batteryvoltage_sensor_ = batteryvoltage_sensor; }
-  void set_batterylevel_sensor(sensor::Sensor *batterylevel_sensor) { batterylevel_sensor_ = batterylevel_sensor; }
-  void set_batterycharging_bsensor(binary_sensor::BinarySensor *batterycharging_bsensor) { batterycharging_bsensor_ = batterycharging_bsensor; }
+  void set_batteryvoltage_sensor(sensor::Sensor *batteryvoltage_sensor) {
+    this->batteryvoltage_sensor_ = batteryvoltage_sensor;
+  }
+  void set_batterylevel_sensor(sensor::Sensor *batterylevel_sensor) {
+    this->batterylevel_sensor_ = batterylevel_sensor;
+  }
+  void set_batterycharging_bsensor(binary_sensor::BinarySensor *batterycharging_bsensor) {
+    this->batterycharging_bsensor_ = batterycharging_bsensor;
+  }
   void set_model(AXP2101Model model) { this->model_ = model; }
 
   /// Backlight brightness 0.0 (off) to 1.0; safe to call before setup.
@@ -58,6 +64,7 @@ public:
   bool set_rail_state(AXP2101Rail rail, bool state);
   bool get_rail_state(AXP2101Rail rail);
   bool set_rail_voltage(AXP2101Rail rail, uint16_t millivolts);
+  uint16_t get_rail_voltage(AXP2101Rail rail);
 
 #ifdef USE_SWITCH
   /// Attach a switch to a power output; a non-zero voltage_mv is programmed at setup.
@@ -71,87 +78,44 @@ public:
   float get_setup_priority() const override;
   void update() override;
 
-private:
-    static std::string GetStartupReason();
-
 protected:
-    void apply_brightness_();
+  /// Single register access through the ESPHome I2C device
+  uint8_t read_reg_(uint8_t reg, bool *ok = nullptr);
+  bool write_reg_(uint8_t reg, uint8_t value);
+  /// Read-modify-write the bits selected by mask
+  bool update_reg_(uint8_t reg, uint8_t mask, uint8_t value);
+  bool set_bit_(uint8_t reg, uint8_t bit, bool value);
+
+  bool battery_connected_();
+  /// Battery voltage in mV, 0 when no battery is present
+  uint16_t battery_voltage_mv_();
+  uint8_t battery_percent_();
+  bool is_charging_();
+
+  /// Set the VSYS shutdown voltage, 2600 mV to 3300 mV in 100 mV steps
+  bool set_sys_power_down_voltage_(uint16_t millivolts);
+
+  void setup_board_();
+  void log_rails_();
+  void apply_brightness_();
+  static std::string get_startup_reason_();
 
 #ifdef USE_SWITCH
-    struct RailSwitch {
-      AXP2101Rail rail;
-      switch_::Switch *sw;
-      uint16_t voltage_mv;
-    };
-    std::vector<RailSwitch> rail_switches_;
+  struct RailSwitch {
+    AXP2101Rail rail;
+    switch_::Switch *sw;
+    uint16_t voltage_mv;
+  };
+  std::vector<RailSwitch> rail_switches_;
 #endif
 
-    sensor::Sensor *batteryvoltage_sensor_{nullptr};
-    sensor::Sensor *batterylevel_sensor_{nullptr};
-    binary_sensor::BinarySensor *batterycharging_bsensor_{nullptr};
-    float brightness_{1.0f};
-    int16_t curr_backlight_mv_{-1};
-    AXP2101Model model_{AXP2101_M5CORE2};
-    bool pmu_ready_{false};
-
-    bool  GetBatState();
-    uint8_t  GetBatData();
-
-    void  EnableCoulombcounter(void);
-    void  DisableCoulombcounter(void);
-    void  StopCoulombcounter(void);
-    void  ClearCoulombcounter(void);
-    uint32_t GetCoulombchargeData(void);
-    uint32_t GetCoulombdischargeData(void);
-    float GetCoulombData(void);
-
-    uint16_t GetVbatData(void) __attribute__((deprecated));
-    uint16_t GetIchargeData(void) __attribute__((deprecated));
-    uint16_t GetIdischargeData(void) __attribute__((deprecated));
-    uint16_t GetTempData(void) __attribute__((deprecated));
-    uint32_t GetPowerbatData(void) __attribute__((deprecated));
-    uint16_t GetVinData(void) __attribute__((deprecated));
-    uint16_t GetIinData(void) __attribute__((deprecated));
-    uint16_t GetVusbinData(void) __attribute__((deprecated));
-    uint16_t GetIusbinData(void) __attribute__((deprecated));
-    uint16_t GetVapsData(void) __attribute__((deprecated));
-    uint8_t GetBtnPress(void);
-
-    // -- sleep
-    void SetSleep(void);
-    void DeepSleep(uint64_t time_in_us = 0);
-    void LightSleep(uint64_t time_in_us = 0);
-
-    // void SetChargeVoltage( uint8_t );
-    void  SetChargeCurrent( uint8_t );
-    float GetBatCurrent();
-    float GetVinVoltage();
-    float GetVinCurrent();
-    float GetVBusVoltage();
-    float GetVBusCurrent();
-    float GetTempInAXP2101();
-    float GetBatPower();
-    float GetBatChargeCurrent();
-    float GetAPSVoltage();
-    float GetBatCoulombInput();
-    float GetBatCoulombOut();
-    uint8_t GetWarningLevel(void);
-    void SetCoulombClear();
-    void SetLDO2( bool State );
-    void SetLDO3( bool State );
-    void SetAdcState(bool State);
-
-    void PowerOff();
-
-
-    void Write1Byte( uint8_t Addr ,  uint8_t Data );
-    uint8_t Read8bit( uint8_t Addr );
-    uint16_t Read12Bit( uint8_t Addr);
-    uint16_t Read13Bit( uint8_t Addr);
-    uint16_t Read16bit( uint8_t Addr );
-    uint32_t Read24bit( uint8_t Addr );
-    uint32_t Read32bit( uint8_t Addr );
-    void ReadBuff( uint8_t Addr , uint8_t Size , uint8_t *Buff );
+  sensor::Sensor *batteryvoltage_sensor_{nullptr};
+  sensor::Sensor *batterylevel_sensor_{nullptr};
+  binary_sensor::BinarySensor *batterycharging_bsensor_{nullptr};
+  float brightness_{1.0f};
+  int16_t curr_backlight_mv_{-1};
+  AXP2101Model model_{AXP2101_M5CORE2};
+  bool pmu_ready_{false};
 };
 
 }  // namespace axp2101
