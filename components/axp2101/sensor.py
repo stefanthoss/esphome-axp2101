@@ -14,7 +14,6 @@ from esphome.const import (
     UNIT_PERCENT,
     UNIT_VOLT,
 )
-from esphome.core import CORE
 from esphome.types import ConfigType
 
 from . import AXP2101Component, AXP2101_MODEL
@@ -55,11 +54,6 @@ CONFIG_SCHEMA = (
 
 async def to_code(config: ConfigType) -> None:
     var = await i2c.new_i2c_component(config)
-
-    cg.add_library("XPowersLib", "^0.3.3")
-    if CORE.using_arduino:
-        # XPowersLib includes <Wire.h>
-        cg.add_library("Wire", None)
 
     cg.add(var.set_model(config[CONF_MODEL]))
     cg.add(var.set_brightness(config[CONF_BRIGHTNESS]))

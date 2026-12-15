@@ -1,34 +1,110 @@
 #include "axp2101.h"
-#include "esp_sleep.h"
+
 #include "esphome/core/log.h"
-#include <Esp.h>
+
+#ifdef USE_ESP32
+#include "esp_sleep.h"
+#include "esp_system.h"
+#endif
 
 namespace esphome {
 namespace axp2101 {
 
-static const char *TAG = "axp2101.sensor";
+static const char *const TAG = "axp2101";
 
-static i2c::I2CDevice *pmu_i2c_device = nullptr;
+// Register map of the X-Powers AXP2101
+static const uint8_t AXP2101_CHIP_ID = 0x4A;
+static const uint8_t REG_STATUS1 = 0x00;
+static const uint8_t REG_STATUS2 = 0x01;
+static const uint8_t REG_IC_TYPE = 0x03;
+static const uint8_t REG_INPUT_VOL_LIMIT = 0x15;
+static const uint8_t REG_INPUT_CUR_LIMIT = 0x16;
+static const uint8_t REG_CHARGE_CTRL = 0x18;
+static const uint8_t REG_VOFF_SET = 0x24;
+static const uint8_t REG_PEKEY_CTRL = 0x27;
+static const uint8_t REG_ADC_CTRL = 0x30;
+static const uint8_t REG_ADC_BAT_VOL_H = 0x34;
+static const uint8_t REG_ADC_BAT_VOL_L = 0x35;
+static const uint8_t REG_IRQ_ENABLE1 = 0x40;
+static const uint8_t REG_IRQ_ENABLE2 = 0x41;
+static const uint8_t REG_IRQ_ENABLE3 = 0x42;
+static const uint8_t REG_IRQ_STATUS1 = 0x48;
+static const uint8_t REG_IRQ_STATUS2 = 0x49;
+static const uint8_t REG_IRQ_STATUS3 = 0x4A;
+static const uint8_t REG_TS_PIN_CTRL = 0x50;
+static const uint8_t REG_IPRECHG_SET = 0x61;
+static const uint8_t REG_ICC_CHG_SET = 0x62;
+static const uint8_t REG_ITERM_CHG_SET = 0x63;
+static const uint8_t REG_CV_CHG_VOL_SET = 0x64;
+static const uint8_t REG_BAT_DET_CTRL = 0x68;
+static const uint8_t REG_CHGLED_SET = 0x69;
+static const uint8_t REG_BTN_BAT_VOL_SET = 0x6A;
+static const uint8_t REG_DCDC_ENABLE = 0x80;
+static const uint8_t REG_DCDC1_VOL_SET = 0x82;
+static const uint8_t REG_DCDC2_VOL_SET = 0x83;
+static const uint8_t REG_DCDC3_VOL_SET = 0x84;
+static const uint8_t REG_DCDC4_VOL_SET = 0x85;
+static const uint8_t REG_DCDC5_VOL_SET = 0x86;
+static const uint8_t REG_LDO_ENABLE0 = 0x90;
+static const uint8_t REG_LDO_ENABLE1 = 0x91;
+static const uint8_t REG_ALDO1_VOL_SET = 0x92;
+static const uint8_t REG_ALDO2_VOL_SET = 0x93;
+static const uint8_t REG_ALDO3_VOL_SET = 0x94;
+static const uint8_t REG_ALDO4_VOL_SET = 0x95;
+static const uint8_t REG_BLDO1_VOL_SET = 0x96;
+static const uint8_t REG_BLDO2_VOL_SET = 0x97;
+static const uint8_t REG_CPUSLDO_VOL_SET = 0x98;
+static const uint8_t REG_DLDO1_VOL_SET = 0x99;
+static const uint8_t REG_DLDO2_VOL_SET = 0x9A;
+static const uint8_t REG_BAT_PERCENT = 0xA4;
 
-// Go through the ESPHome I2C device so the configured bus and address are honoured
-static int pmu_read_reg(uint8_t, uint8_t reg, uint8_t *data, uint8_t len) {
-  if (pmu_i2c_device == nullptr) {
-    return -1;
-  }
-  return pmu_i2c_device->read_bytes(reg, data, len) ? 0 : -1;
-}
+/**
+ * One programmable stretch of a rail's output voltage. The register field holds
+ * `base + (millivolts - min_mv) / step_mv`, so a rail whose field is not contiguous
+ * simply lists several stretches.
+ */
+struct RailRange {
+  uint16_t min_mv;
+  uint16_t max_mv;
+  uint16_t step_mv;
+  uint16_t base;
+};
 
-static int pmu_write_reg(uint8_t, uint8_t reg, uint8_t *data, uint8_t len) {
-  if (pmu_i2c_device == nullptr) {
-    return -1;
-  }
-  if (len == 1) {
-    return pmu_i2c_device->write_byte(reg, data[0]) ? 0 : -1;
-  }
-  return pmu_i2c_device->write_bytes(reg, data, len) ? 0 : -1;
-}
+struct RailInfo {
+  uint8_t enable_reg;
+  uint8_t enable_bit;
+  uint8_t voltage_reg;
+  uint8_t voltage_mask;
+  uint8_t num_ranges;
+  RailRange ranges[3];
+};
 
-static XPowersPMU PMU(AXP2101_SLAVE_ADDRESS, pmu_read_reg, pmu_write_reg);
+// Indexed by AXP2101Rail
+static const RailInfo RAIL_INFOS[] = {
+    {REG_DCDC_ENABLE, 0, REG_DCDC1_VOL_SET, 0x1F, 1, {{1500, 3400, 100, 0}}},
+    {REG_DCDC_ENABLE, 1, REG_DCDC2_VOL_SET, 0x7F, 2, {{500, 1200, 10, 0}, {1220, 1540, 20, 71}}},
+    {REG_DCDC_ENABLE, 2, REG_DCDC3_VOL_SET, 0x7F, 3,
+     {{500, 1200, 10, 0}, {1220, 1540, 20, 71}, {1600, 3400, 100, 88}}},
+    {REG_DCDC_ENABLE, 3, REG_DCDC4_VOL_SET, 0x7F, 2, {{500, 1200, 10, 0}, {1220, 1840, 20, 71}}},
+    {REG_DCDC_ENABLE, 4, REG_DCDC5_VOL_SET, 0x1F, 2,
+     {{1200, 1200, 100, 0x19}, {1400, 3700, 100, 0}}},
+    {REG_LDO_ENABLE0, 0, REG_ALDO1_VOL_SET, 0x1F, 1, {{500, 3500, 100, 0}}},
+    {REG_LDO_ENABLE0, 1, REG_ALDO2_VOL_SET, 0x1F, 1, {{500, 3500, 100, 0}}},
+    {REG_LDO_ENABLE0, 2, REG_ALDO3_VOL_SET, 0x1F, 1, {{500, 3500, 100, 0}}},
+    {REG_LDO_ENABLE0, 3, REG_ALDO4_VOL_SET, 0x1F, 1, {{500, 3500, 100, 0}}},
+    {REG_LDO_ENABLE0, 4, REG_BLDO1_VOL_SET, 0x1F, 1, {{500, 3500, 100, 0}}},
+    {REG_LDO_ENABLE0, 5, REG_BLDO2_VOL_SET, 0x1F, 1, {{500, 3500, 100, 0}}},
+    {REG_LDO_ENABLE0, 7, REG_DLDO1_VOL_SET, 0x1F, 1, {{500, 3400, 100, 0}}},
+    {REG_LDO_ENABLE1, 0, REG_DLDO2_VOL_SET, 0x1F, 1, {{500, 3400, 100, 0}}},
+    {REG_LDO_ENABLE0, 6, REG_CPUSLDO_VOL_SET, 0x1F, 1, {{500, 1400, 50, 0}}},
+    // VRTC is the trickle charge for the RTC backup cell, not a logic supply
+    {REG_CHARGE_CTRL, 2, REG_BTN_BAT_VOL_SET, 0x07, 1, {{2600, 3300, 100, 0}}},
+};
+static constexpr size_t NUM_RAILS = sizeof(RAIL_INFOS) / sizeof(RAIL_INFOS[0]);
+static_assert(NUM_RAILS == static_cast<size_t>(AXP2101_RAIL_VRTC) + 1,
+              "RAIL_INFOS must cover every AXP2101Rail");
+
+static const RailInfo &rail_info(AXP2101Rail rail) { return RAIL_INFOS[rail]; }
 
 const char *rail_to_str(AXP2101Rail rail) {
   switch (rail) {
@@ -66,337 +142,246 @@ const char *rail_to_str(AXP2101Rail rail) {
   return "UNKNOWN";
 }
 
-// XPowersLib's generic channel API is protected, so map each rail onto its per-output methods.
-#define AXP2101_RAIL_ON_OFF(rail, on, off) \
-  case rail: \
-    ok = state ? PMU.on() : PMU.off(); \
-    break;
-
-#ifdef USE_SWITCH
-void AXP2101Component::register_rail_switch(AXP2101Rail rail, switch_::Switch *sw, uint16_t voltage_mv) {
-    this->rail_switches_.push_back({rail, sw, voltage_mv});
+uint8_t AXP2101Component::read_reg_(uint8_t reg, bool *ok) {
+  uint8_t value = 0;
+  const bool success = this->read_byte(reg, &value);
+  if (ok != nullptr) {
+    *ok = success;
+  }
+  if (!success) {
+    ESP_LOGW(TAG, "Reading register 0x%02X failed", reg);
+  }
+  return value;
 }
-#endif
+
+bool AXP2101Component::write_reg_(uint8_t reg, uint8_t value) {
+  if (!this->write_byte(reg, value)) {
+    ESP_LOGW(TAG, "Writing register 0x%02X failed", reg);
+    return false;
+  }
+  return true;
+}
+
+bool AXP2101Component::update_reg_(uint8_t reg, uint8_t mask, uint8_t value) {
+  bool ok = true;
+  const uint8_t current = this->read_reg_(reg, &ok);
+  if (!ok) {
+    return false;
+  }
+  return this->write_reg_(reg, (current & ~mask) | (value & mask));
+}
+
+bool AXP2101Component::set_bit_(uint8_t reg, uint8_t bit, bool value) {
+  return this->update_reg_(reg, 1 << bit, value ? 1 << bit : 0);
+}
 
 bool AXP2101Component::set_rail_state(AXP2101Rail rail, bool state) {
-  bool ok = false;
-  switch (rail) {
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC1, enableDC1, disableDC1)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC2, enableDC2, disableDC2)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC3, enableDC3, disableDC3)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC4, enableDC4, disableDC4)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DCDC5, enableDC5, disableDC5)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_ALDO1, enableALDO1, disableALDO1)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_ALDO2, enableALDO2, disableALDO2)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_ALDO3, enableALDO3, disableALDO3)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_ALDO4, enableALDO4, disableALDO4)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_BLDO1, enableBLDO1, disableBLDO1)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_BLDO2, enableBLDO2, disableBLDO2)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DLDO1, enableDLDO1, disableDLDO1)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_DLDO2, enableDLDO2, disableDLDO2)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_CPUSLDO, enableCPUSLDO, disableCPUSLDO)
-    AXP2101_RAIL_ON_OFF(AXP2101_RAIL_VRTC, enableButtonBatteryCharge, disableButtonBatteryCharge)
-  }
-#undef AXP2101_RAIL_ON_OFF
-
+  const RailInfo &info = rail_info(rail);
+  const bool ok = this->set_bit_(info.enable_reg, info.enable_bit, state);
   if (!ok) {
     ESP_LOGW(TAG, "Failed to %s rail %s", state ? "enable" : "disable", rail_to_str(rail));
   }
   return ok;
 }
 
-#define AXP2101_RAIL_STATE(rail, query) \
-  case rail: \
-    return PMU.query();
-
 bool AXP2101Component::get_rail_state(AXP2101Rail rail) {
-  switch (rail) {
-    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC1, isEnableDC1)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC2, isEnableDC2)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC3, isEnableDC3)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC4, isEnableDC4)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_DCDC5, isEnableDC5)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_ALDO1, isEnableALDO1)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_ALDO2, isEnableALDO2)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_ALDO3, isEnableALDO3)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_ALDO4, isEnableALDO4)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_BLDO1, isEnableBLDO1)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_BLDO2, isEnableBLDO2)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_DLDO1, isEnableDLDO1)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_DLDO2, isEnableDLDO2)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_CPUSLDO, isEnableCPUSLDO)
-    AXP2101_RAIL_STATE(AXP2101_RAIL_VRTC, isEnableButtonBatteryCharge)
-  }
-#undef AXP2101_RAIL_STATE
-
-  return false;
+  const RailInfo &info = rail_info(rail);
+  return (this->read_reg_(info.enable_reg) & (1 << info.enable_bit)) != 0;
 }
 
-#define AXP2101_RAIL_VOLTAGE(rail, set) \
-  case rail: \
-    ok = PMU.set(millivolts); \
-    break;
-
 bool AXP2101Component::set_rail_voltage(AXP2101Rail rail, uint16_t millivolts) {
-  bool ok = false;
-  switch (rail) {
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC1, setDC1Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC2, setDC2Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC3, setDC3Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC4, setDC4Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DCDC5, setDC5Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_ALDO1, setALDO1Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_ALDO2, setALDO2Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_ALDO3, setALDO3Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_ALDO4, setALDO4Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_BLDO1, setBLDO1Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_BLDO2, setBLDO2Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DLDO1, setDLDO1Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_DLDO2, setDLDO2Voltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_CPUSLDO, setCPUSLDOVoltage)
-    AXP2101_RAIL_VOLTAGE(AXP2101_RAIL_VRTC, setButtonBatteryChargeVoltage)
+  const RailInfo &info = rail_info(rail);
+  uint8_t value = 0;
+  bool valid = false;
+  for (uint8_t i = 0; i < info.num_ranges; i++) {
+    const RailRange &range = info.ranges[i];
+    if (millivolts < range.min_mv || millivolts > range.max_mv ||
+        (millivolts - range.min_mv) % range.step_mv != 0) {
+      continue;
+    }
+    value = range.base + (millivolts - range.min_mv) / range.step_mv;
+    valid = true;
+    break;
   }
-#undef AXP2101_RAIL_VOLTAGE
+  if (!valid) {
+    ESP_LOGW(TAG, "Failed to set %s to %u mV", rail_to_str(rail), millivolts);
+    return false;
+  }
 
+  const bool ok = this->update_reg_(info.voltage_reg, info.voltage_mask, value);
   if (!ok) {
     ESP_LOGW(TAG, "Failed to set %s to %u mV", rail_to_str(rail), millivolts);
   }
   return ok;
 }
 
-void AXP2101Component::setup()
-{
-    pmu_i2c_device = this;
-
-    const uint8_t chip_id = PMU.getChipID();
-    if (chip_id != XPOWERS_AXP2101_CHIP_ID) {
-        ESP_LOGE(TAG, "No AXP2101 at address 0x%02X (chip ID 0x%02X, expected 0x%02X)",
-                 this->get_i2c_address(), chip_id, XPOWERS_AXP2101_CHIP_ID);
-        this->mark_failed();
-        return;
+uint16_t AXP2101Component::get_rail_voltage(AXP2101Rail rail) {
+  const RailInfo &info = rail_info(rail);
+  const uint8_t value = this->read_reg_(info.voltage_reg) & info.voltage_mask;
+  for (uint8_t i = 0; i < info.num_ranges; i++) {
+    const RailRange &range = info.ranges[i];
+    const uint8_t last = range.base + (range.max_mv - range.min_mv) / range.step_mv;
+    if (value >= range.base && value <= last) {
+      return range.min_mv + (value - range.base) * range.step_mv;
     }
-    ESP_LOGCONFIG(TAG, "AXP2101 found (chip ID 0x%02X)", chip_id);
-    ESP_LOGCONFIG(TAG, "Startup reason: %s", GetStartupReason().c_str());
+  }
+  return 0;
+}
 
-    // Set the minimum common working voltage of the PMU VBUS input,
-    // below this value will turn off the PMU
-    PMU.setVbusVoltageLimit(XPOWERS_AXP2101_VBUS_VOL_LIM_4V36);
+bool AXP2101Component::set_sys_power_down_voltage_(uint16_t millivolts) {
+  if (millivolts < 2600 || millivolts > 3300 || millivolts % 100 != 0) {
+    ESP_LOGW(TAG, "VSYS shutdown voltage must be 2600-3300 mV in 100 mV steps, got %u mV",
+             millivolts);
+    return false;
+  }
+  return this->update_reg_(REG_VOFF_SET, 0x07, (millivolts - 2600) / 100);
+}
 
-    // Set the maximum current of the PMU VBUS input,
-    // higher than this value will turn off the PMU
-    PMU.setVbusCurrentLimit(XPOWERS_AXP2101_VBUS_CUR_LIM_1500MA);
+bool AXP2101Component::battery_connected_() { return (this->read_reg_(REG_STATUS1) & 0x08) != 0; }
 
+uint16_t AXP2101Component::battery_voltage_mv_() {
+  if (!this->battery_connected_()) {
+    return 0;
+  }
+  // 13-bit ADC result, top 5 bits and low 8 bits in separate registers
+  const uint8_t high = this->read_reg_(REG_ADC_BAT_VOL_H);
+  const uint8_t low = this->read_reg_(REG_ADC_BAT_VOL_L);
+  return ((high & 0x1F) << 8) | low;
+}
 
-    // Get the VSYS shutdown voltage
-    uint16_t vol = PMU.getSysPowerDownVoltage();
-    ESP_LOGCONFIG(TAG, "->  getSysPowerDownVoltage:%u", vol);
+uint8_t AXP2101Component::battery_percent_() { return this->read_reg_(REG_BAT_PERCENT); }
 
-    // Set VSY off voltage as 2600mV , Adjustment range 2600mV ~ 3300mV
-    PMU.setSysPowerDownVoltage(2600);
+bool AXP2101Component::is_charging_() {
+  // STATUS2<7:5> charge status: 0 standby, 1 charging, 2 discharge
+  return (this->read_reg_(REG_STATUS2) >> 5) == 0x01;
+}
 
-    vol = PMU.getSysPowerDownVoltage();
-    ESP_LOGCONFIG(TAG, "->  getSysPowerDownVoltage:%u", vol);
+// M5Stack Core2 V1.1 rail defaults, matching what M5Stack's own firmware programs.
+// state: 1 enable, -1 disable, 0 leave as the PMIC came up. ALDO3 (speaker amplifier)
+// and DLDO1 (vibration motor) are parked: the PMIC keeps its outputs across a restart
+// and a powered amplifier hisses while its input floats.
+struct BoardRailSetting {
+  AXP2101Rail rail;
+  uint16_t voltage_mv;
+  int8_t state;
+};
 
+static const BoardRailSetting CORE2_RAILS[] = {
+    {AXP2101_RAIL_DCDC1, 3300, 0},
+    {AXP2101_RAIL_DCDC2, 1000, 1},
+    {AXP2101_RAIL_DCDC3, 3300, 1},
+    {AXP2101_RAIL_DCDC4, 1000, 1},
+    {AXP2101_RAIL_DCDC5, 3300, 1},
+    {AXP2101_RAIL_ALDO1, 3300, 1},
+    {AXP2101_RAIL_ALDO2, 3300, 1},
+    {AXP2101_RAIL_ALDO3, 3300, -1},
+    {AXP2101_RAIL_ALDO4, 3300, 1},
+    {AXP2101_RAIL_BLDO1, 3300, 1},
+    {AXP2101_RAIL_BLDO2, 3300, 1},
+    {AXP2101_RAIL_DLDO1, 3300, -1},
+    {AXP2101_RAIL_DLDO2, 0, 0},
+    {AXP2101_RAIL_CPUSLDO, 1000, 1},
+};
 
-    // DC1 IMAX=2A
-    // 1500~3400mV,100mV/step,20steps
-    PMU.setDC1Voltage(3300);
-    ESP_LOGCONFIG(TAG, "DC1  : %s   Voltage:%u mV",  PMU.isEnableDC1()  ? "+" : "-", PMU.getDC1Voltage());
+void AXP2101Component::setup_board_() {
+  switch (this->model_) {
+    case AXP2101_M5CORE2:
+      for (const auto &setting : CORE2_RAILS) {
+        if (setting.voltage_mv != 0) {
+          this->set_rail_voltage(setting.rail, setting.voltage_mv);
+        }
+        if (setting.state != 0) {
+          this->set_rail_state(setting.rail, setting.state > 0);
+        }
+      }
+      break;
+  }
+}
 
-    // DC2 IMAX=2A
-    // 500~1200mV  10mV/step,71steps
-    // 1220~1540mV 20mV/step,17steps
-    PMU.setDC2Voltage(1000);
-    ESP_LOGCONFIG(TAG, "DC2  : %s   Voltage:%u mV",  PMU.isEnableDC2()  ? "+" : "-", PMU.getDC2Voltage());
-
-    // DC3 IMAX = 2A
-    // 500~1200mV,10mV/step,71steps
-    // 1220~1540mV,20mV/step,17steps
-    // 1600~3400mV,100mV/step,19steps
-    PMU.setDC3Voltage(3300);
-    ESP_LOGCONFIG(TAG, "DC3  : %s   Voltage:%u mV",  PMU.isEnableDC3()  ? "+" : "-", PMU.getDC3Voltage());
-
-    // DCDC4 IMAX=1.5A
-    // 500~1200mV,10mV/step,71steps
-    // 1220~1840mV,20mV/step,32steps
-    PMU.setDC4Voltage(1000);
-    ESP_LOGCONFIG(TAG, "DC4  : %s   Voltage:%u mV",  PMU.isEnableDC4()  ? "+" : "-", PMU.getDC4Voltage());
-
-    // DC5 IMAX=2A
-    // 1200mV
-    // 1400~3700mV,100mV/step,24steps
-    PMU.setDC5Voltage(3300);
-    ESP_LOGCONFIG(TAG, "DC5  : %s   Voltage:%u mV",  PMU.isEnableDC5()  ? "+" : "-", PMU.getDC5Voltage());
-
-    //ALDO1 IMAX=300mA
-    //500~3500mV, 100mV/step,31steps
-    PMU.setALDO1Voltage(3300);
-
-    //ALDO2 IMAX=300mA
-    //500~3500mV, 100mV/step,31steps
-    PMU.setALDO2Voltage(3300);
-
-    //ALDO3 IMAX=300mA
-    //500~3500mV, 100mV/step,31steps
-    PMU.setALDO3Voltage(3300);
-
-    //ALDO4 IMAX=300mA
-    //500~3500mV, 100mV/step,31steps
-    PMU.setALDO4Voltage(3300);
-
-    //BLDO1 IMAX=300mA
-    //500~3500mV, 100mV/step,31steps
-    PMU.setBLDO1Voltage(3300);
-
-    //BLDO2 IMAX=300mA
-    //500~3500mV, 100mV/step,31steps
-    PMU.setBLDO2Voltage(3300);
-
-    //CPUSLDO IMAX=30mA
-    //500~1400mV,50mV/step,19steps
-    PMU.setCPUSLDOVoltage(1000);
-
-    //DLDO1 IMAX=300mA
-    //500~3400mV, 100mV/step,29steps
-    PMU.setDLDO1Voltage(3300);
-
-    //DLDO2 IMAX=300mA
-    //500~1400mV, 50mV/step,2steps
-    // PMU.setDLDO2Voltage(3300);
-
-
-    // PMU.enableDC1();
-    PMU.enableDC2();
-    PMU.enableDC3();
-    PMU.enableDC4();
-    PMU.enableDC5();
-    PMU.enableALDO1();
-    PMU.enableALDO2();
-    // PMU.enableALDO3(); // This is the speaker
-    PMU.enableALDO4();
-    PMU.enableBLDO1();
-    PMU.enableBLDO2();
-    PMU.enableCPUSLDO();
-    // PMU.enableDLDO1(); // This is the vibration motor
-    // PMU.enableDLDO2();
-
-    // The PMIC keeps its outputs across a restart and a powered Core2 V1.1
-    // amplifier hisses, so park these; registered switches drive them next.
-    PMU.disableALDO3();
-    PMU.disableDLDO1();
-
-    ESP_LOGCONFIG(TAG, "DC1  : %s   Voltage:%u mV",  PMU.isEnableDC1()  ? "+" : "-", PMU.getDC1Voltage());
-    ESP_LOGCONFIG(TAG, "DC2  : %s   Voltage:%u mV",  PMU.isEnableDC2()  ? "+" : "-", PMU.getDC2Voltage());
-    ESP_LOGCONFIG(TAG, "DC3  : %s   Voltage:%u mV",  PMU.isEnableDC3()  ? "+" : "-", PMU.getDC3Voltage());
-    ESP_LOGCONFIG(TAG, "DC4  : %s   Voltage:%u mV",  PMU.isEnableDC4()  ? "+" : "-", PMU.getDC4Voltage());
-    ESP_LOGCONFIG(TAG, "DC5  : %s   Voltage:%u mV",  PMU.isEnableDC5()  ? "+" : "-", PMU.getDC5Voltage());
-    ESP_LOGCONFIG(TAG, "ALDO1: %s   Voltage:%u mV",  PMU.isEnableALDO1()  ? "+" : "-", PMU.getALDO1Voltage());
-    ESP_LOGCONFIG(TAG, "ALDO2: %s   Voltage:%u mV",  PMU.isEnableALDO2()  ? "+" : "-", PMU.getALDO2Voltage());
-    ESP_LOGCONFIG(TAG, "ALDO3: %s   Voltage:%u mV",  PMU.isEnableALDO3()  ? "+" : "-", PMU.getALDO3Voltage());
-    ESP_LOGCONFIG(TAG, "ALDO4: %s   Voltage:%u mV",  PMU.isEnableALDO4()  ? "+" : "-", PMU.getALDO4Voltage());
-    ESP_LOGCONFIG(TAG, "BLDO1: %s   Voltage:%u mV",  PMU.isEnableBLDO1()  ? "+" : "-", PMU.getBLDO1Voltage());
-    ESP_LOGCONFIG(TAG, "BLDO2: %s   Voltage:%u mV",  PMU.isEnableBLDO2()  ? "+" : "-", PMU.getBLDO2Voltage());
-    ESP_LOGCONFIG(TAG, "CPUSLDO: %s Voltage:%u mV",  PMU.isEnableCPUSLDO() ? "+" : "-", PMU.getCPUSLDOVoltage());
-    ESP_LOGCONFIG(TAG, "DLDO1: %s   Voltage:%u mV",  PMU.isEnableDLDO1()  ? "+" : "-", PMU.getDLDO1Voltage());
-    ESP_LOGCONFIG(TAG, "DLDO2: %s   Voltage:%u mV",  PMU.isEnableDLDO2()  ? "+" : "-", PMU.getDLDO2Voltage());
-
-    // Set the time of pressing the button to turn off
-    PMU.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
-    uint8_t opt = PMU.getPowerKeyPressOffTime();
-    switch (opt) {
-    case XPOWERS_POWEROFF_4S:
-        ESP_LOGCONFIG(TAG, "PowerKeyPressOffTime: 4 Second");
-        break;
-    case XPOWERS_POWEROFF_6S:
-        ESP_LOGCONFIG(TAG, "PowerKeyPressOffTime: 6 Second");
-        break;
-    case XPOWERS_POWEROFF_8S:
-        ESP_LOGCONFIG(TAG, "PowerKeyPressOffTime: 8 Second");
-        break;
-    case XPOWERS_POWEROFF_10S:
-        ESP_LOGCONFIG(TAG, "PowerKeyPressOffTime: 10 Second");
-        break;
-    default:
-        break;
-    }
-    // Set the button power-on press time
-    PMU.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
-    opt = PMU.getPowerKeyPressOnTime();
-    switch (opt) {
-    case XPOWERS_POWERON_128MS:
-        ESP_LOGCONFIG(TAG, "PowerKeyPressOnTime: 128 Ms");
-        break;
-    case XPOWERS_POWERON_512MS:
-        ESP_LOGCONFIG(TAG, "PowerKeyPressOnTime: 512 Ms");
-        break;
-    case XPOWERS_POWERON_1S:
-        ESP_LOGCONFIG(TAG, "PowerKeyPressOnTime: 1 Second");
-        break;
-    case XPOWERS_POWERON_2S:
-        ESP_LOGCONFIG(TAG, "PowerKeyPressOnTime: 2 Second");
-        break;
-    default:
-        break;
-    }
-
-    // It is necessary to disable the detection function of the TS pin on the board
-    // without the battery temperature detection function, otherwise it will cause abnormal charging
-    PMU.disableTSPinMeasure();
-
-    PMU.enableTemperatureMeasure();
-
-    // Enable internal ADC detection
-    PMU.enableBattDetection();
-    PMU.enableVbusVoltageMeasure();
-    PMU.enableBattVoltageMeasure();
-    PMU.enableSystemVoltageMeasure();
-
-
-    /*
-      The default setting is CHGLED is automatically controlled by the PMU.
-    - XPOWERS_CHG_LED_OFF,
-    - XPOWERS_CHG_LED_BLINK_1HZ,
-    - XPOWERS_CHG_LED_BLINK_4HZ,
-    - XPOWERS_CHG_LED_ON,
-    - XPOWERS_CHG_LED_CTRL_CHG,
-    * */
-    PMU.setChargingLedMode(XPOWERS_CHG_LED_OFF);
-
-
-    // Nothing consumes PMIC interrupts; leave the IRQ pin deasserted.
-    PMU.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
-    PMU.clearIrqStatus();
-
-    // Set the precharge charging current
-    PMU.setPrechargeCurr(XPOWERS_AXP2101_PRECHARGE_50MA);
-    // Set constant current charge current limit
-    PMU.setChargerConstantCurr(XPOWERS_AXP2101_CHG_CUR_200MA);
-    // Set stop charging termination current
-    PMU.setChargerTerminationCurr(XPOWERS_AXP2101_CHG_ITERM_25MA);
-
-    // Set charge cut-off voltage
-    PMU.setChargeTargetVoltage(XPOWERS_AXP2101_CHG_VOL_4V1);
-
-    // Left disabled, nothing feeds it.
-    PMU.disableWatchdog();
-
-    // Enable Button Battery charge
-    PMU.enableButtonBatteryCharge();
-
-    // Set Button Battery charge voltage
-    PMU.setButtonBatteryChargeVoltage(3300);
-
-    this->pmu_ready_ = true;
-    this->apply_brightness_();
+void AXP2101Component::log_rails_() {
+  for (size_t i = 0; i < NUM_RAILS; i++) {
+    const AXP2101Rail rail = static_cast<AXP2101Rail>(i);
+    const bool on = this->get_rail_state(rail);
+    ESP_LOGCONFIG(TAG, "  %-7s %s  %4u mV", rail_to_str(rail), on ? "+" : "-",
+                  this->get_rail_voltage(rail));
+  }
+}
 
 #ifdef USE_SWITCH
-    for (auto &entry : this->rail_switches_) {
-        if (entry.voltage_mv != 0) {
-            this->set_rail_voltage(entry.rail, entry.voltage_mv);
-        }
-        // Restore mode decides, otherwise show what the PMIC came up with.
-        entry.sw->restore(this->get_rail_state(entry.rail));
+void AXP2101Component::register_rail_switch(AXP2101Rail rail, switch_::Switch *sw,
+                                            uint16_t voltage_mv) {
+  this->rail_switches_.push_back({rail, sw, voltage_mv});
+}
+#endif
+
+void AXP2101Component::setup() {
+  const uint8_t chip_id = this->read_reg_(REG_IC_TYPE);
+  if (chip_id != AXP2101_CHIP_ID) {
+    ESP_LOGE(TAG, "No AXP2101 at address 0x%02X (chip ID 0x%02X, expected 0x%02X)",
+             this->get_i2c_address(), chip_id, AXP2101_CHIP_ID);
+    this->mark_failed();
+    return;
+  }
+  ESP_LOGCONFIG(TAG, "AXP2101 found (chip ID 0x%02X)", chip_id);
+  ESP_LOGCONFIG(TAG, "Startup reason: %s", get_startup_reason_().c_str());
+
+  // Power the PMIC down when VBUS sags below 4.36 V or draws more than 1500 mA
+  this->update_reg_(REG_INPUT_VOL_LIMIT, 0x0F, 6);
+  this->update_reg_(REG_INPUT_CUR_LIMIT, 0x07, 4);
+
+  // Shut the system down no earlier than 2600 mV, range is 2600-3300 mV
+  this->set_sys_power_down_voltage_(2600);
+  const uint16_t voff_mv = 2600 + (this->read_reg_(REG_VOFF_SET) & 0x07) * 100;
+  ESP_LOGCONFIG(TAG, "VSYS shutdown voltage: %u mV", voff_mv);
+
+  // PEKEY: 128 ms press powers on, 4 s press powers off
+  this->update_reg_(REG_PEKEY_CTRL, 0x0F, 0x00);
+
+  // The board has no battery temperature sensor; a floating TS pin stops charging
+  this->update_reg_(REG_TS_PIN_CTRL, 0x1F, 0x10);
+
+  // ADC: battery voltage, VBUS, system voltage and die temperature, TS input off
+  this->update_reg_(REG_ADC_CTRL, 0x1F, 0x1D);
+  this->set_bit_(REG_BAT_DET_CTRL, 0, true);
+
+  // Charge profile: 50 mA precharge, 200 mA constant current, 25 mA termination, 4.1 V target
+  this->update_reg_(REG_IPRECHG_SET, 0x0F, 2);
+  this->update_reg_(REG_ICC_CHG_SET, 0x1F, 5);
+  this->update_reg_(REG_ITERM_CHG_SET, 0x0F, 1);
+  this->update_reg_(REG_CV_CHG_VOL_SET, 0x07, 1);
+
+  // Charging LED off, bits 0 and 2 hand the LED to software control
+  this->update_reg_(REG_CHGLED_SET, 0x37, 0x05);
+
+  // Nothing consumes PMIC interrupts; leave the IRQ pin deasserted
+  this->write_reg_(REG_IRQ_ENABLE1, 0x00);
+  this->write_reg_(REG_IRQ_ENABLE2, 0x00);
+  this->write_reg_(REG_IRQ_ENABLE3, 0x00);
+  this->write_reg_(REG_IRQ_STATUS1, 0xFF);
+  this->write_reg_(REG_IRQ_STATUS2, 0xFF);
+  this->write_reg_(REG_IRQ_STATUS3, 0xFF);
+
+  // Watchdog stays off, nothing feeds it; its interrupt went with the ones above
+  this->set_bit_(REG_CHARGE_CTRL, 0, false);
+
+  // Trickle charge the RTC backup cell at 3.3 V
+  this->set_rail_state(AXP2101_RAIL_VRTC, true);
+  this->set_rail_voltage(AXP2101_RAIL_VRTC, 3300);
+
+  this->setup_board_();
+
+  this->pmu_ready_ = true;
+  this->apply_brightness_();
+  this->log_rails_();
+
+#ifdef USE_SWITCH
+  for (auto &entry : this->rail_switches_) {
+    if (entry.voltage_mv != 0) {
+      this->set_rail_voltage(entry.rail, entry.voltage_mv);
     }
+    // Restore mode decides, otherwise show what the PMIC came up with.
+    entry.sw->restore(this->get_rail_state(entry.rail));
+  }
 #endif
 }
 
@@ -413,540 +398,121 @@ void AXP2101Component::dump_config() {
 float AXP2101Component::get_setup_priority() const { return setup_priority::DATA; }
 
 void AXP2101Component::update() {
+  if (this->batteryvoltage_sensor_ != nullptr || this->batterylevel_sensor_ != nullptr) {
+    const float vbat = this->battery_voltage_mv_();
+    ESP_LOGD(TAG, "Got Battery Voltage=%f", vbat);
 
-    if (this->batteryvoltage_sensor_ != nullptr || this->batterylevel_sensor_ != nullptr) {
-      const float vbat = PMU.getBattVoltage();
-      ESP_LOGD(TAG, "Got Battery Voltage=%f", vbat);
-
-      if (this->batteryvoltage_sensor_ != nullptr) {
-        this->batteryvoltage_sensor_->publish_state(vbat / 1000.);
-      }
-
-      if (this->batterylevel_sensor_ != nullptr) {
-        // The PMU learns the battery curve and calibrates the percentage after
-        // a charge and discharge cycle, so early readings can be off
-        float batterylevel;
-        if (PMU.isBatteryConnect()) {
-          batterylevel = PMU.getBatteryPercent();
-        } else {
-          batterylevel = 100.0 * ((vbat - 3.0) / (4.1 - 3.0));
-        }
-
-        batterylevel = clamp(batterylevel, 0.0f, 100.0f);
-        ESP_LOGD(TAG, "Got Battery Level=%f", batterylevel);
-        this->batterylevel_sensor_->publish_state(batterylevel);
-      }
+    if (this->batteryvoltage_sensor_ != nullptr) {
+      this->batteryvoltage_sensor_->publish_state(vbat / 1000.);
     }
 
-    if (this->batterycharging_bsensor_ != nullptr) {
-      bool vcharging = PMU.isCharging();
-
-      ESP_LOGD(TAG, "Got Battery Charging=%s", vcharging ? "true" : "false");
-      this->batterycharging_bsensor_->publish_state(vcharging);
+    if (this->batterylevel_sensor_ != nullptr) {
+      // The gauge learns the battery curve and calibrates after a charge and discharge
+      // cycle, so early readings can be off.
+      const float batterylevel = this->battery_connected_() ? this->battery_percent_() : 0.0f;
+      ESP_LOGD(TAG, "Got Battery Level=%f", batterylevel);
+      this->batterylevel_sensor_->publish_state(clamp(batterylevel, 0.0f, 100.0f));
     }
-
-    this->apply_brightness_();
-}
-
-void AXP2101Component::Write1Byte( uint8_t Addr ,  uint8_t Data )
-{
-    this->write_byte(Addr, Data);
-}
-
-uint8_t AXP2101Component::Read8bit( uint8_t Addr )
-{
-    uint8_t data;
-    this->read_byte(Addr, &data);
-    return data;
-}
-
-uint16_t AXP2101Component::Read12Bit( uint8_t Addr)
-{
-    uint16_t Data = 0;
-    uint8_t buf[2];
-    ReadBuff(Addr,2,buf);
-    Data = ((buf[0] << 4) + buf[1]); //
-    return Data;
-}
-
-uint16_t AXP2101Component::Read13Bit( uint8_t Addr)
-{
-    uint16_t Data = 0;
-    uint8_t buf[2];
-    ReadBuff(Addr,2,buf);
-    Data = ((buf[0] << 5) + buf[1]); //
-    return Data;
-}
-
-uint16_t AXP2101Component::Read16bit( uint8_t Addr )
-{
-    uint32_t ReData = 0;
-    uint8_t Buff[2];
-    this->read_bytes(Addr, Buff, sizeof(Buff));
-    for( int i = 0 ; i < sizeof(Buff) ; i++ )
-    {
-        ReData <<= 8;
-        ReData |= Buff[i];
-    }
-    return ReData;
-}
-
-uint32_t AXP2101Component::Read24bit( uint8_t Addr )
-{
-    uint32_t ReData = 0;
-    uint8_t Buff[3];
-    this->read_bytes(Addr, Buff, sizeof(Buff));
-    for( int i = 0 ; i < sizeof(Buff) ; i++ )
-    {
-        ReData <<= 8;
-        ReData |= Buff[i];
-    }
-    return ReData;
-}
-
-uint32_t AXP2101Component::Read32bit( uint8_t Addr )
-{
-    uint32_t ReData = 0;
-    uint8_t Buff[4];
-    this->read_bytes(Addr, Buff, sizeof(Buff));
-    for( int i = 0 ; i < sizeof(Buff) ; i++ )
-    {
-        ReData <<= 8;
-        ReData |= Buff[i];
-    }
-    return ReData;
-}
-
-void AXP2101Component::ReadBuff( uint8_t Addr , uint8_t Size , uint8_t *Buff )
-{
-    this->read_bytes(Addr, Buff, Size);
-}
-
-void AXP2101Component::apply_brightness_()
-{
-    if (!this->pmu_ready_)
-    {
-        return;
-    }
-
-    switch (this->model_) {
-      case AXP2101_M5CORE2:
-      {
-        // No PWM output on the AXP2101: dim by programming the BLDO1 voltage
-        const uint16_t c_min_mv = 1800;
-        const uint16_t c_max_mv = 3300;
-        int16_t millivolts = -1;
-        if (this->brightness_ > 0.0f)
-        {
-          millivolts = c_min_mv + static_cast<uint16_t>(this->brightness_ * (c_max_mv - c_min_mv));
-          millivolts = (millivolts / 100) * 100;
-        }
-
-        // Light transitions call this constantly, skip unchanged settings.
-        if (millivolts == this->curr_backlight_mv_)
-        {
-          return;
-        }
-        this->curr_backlight_mv_ = millivolts;
-
-        if (millivolts < 0)
-        {
-            ESP_LOGD(TAG, "Backlight off");
-            PMU.disableBLDO1();
-            break;
-        }
-
-        ESP_LOGD(TAG, "Backlight brightness=%.0f%% -> BLDO1 %d mV", this->brightness_ * 100.0f, millivolts);
-        if (!PMU.setBLDO1Voltage(millivolts))
-        {
-            ESP_LOGW(TAG, "Failed to set backlight voltage to %d mV", millivolts);
-        }
-        PMU.enableBLDO1();
-        break;
-      }
-    }
-}
-
-bool AXP2101Component::GetBatState()
-{
-    if( Read8bit(0x01) & 0x20 )
-        return true;
-    else
-        return false;
-}
-
-uint8_t AXP2101Component::GetBatData()
-{
-    return Read8bit(0x75);
-}
-//---------coulombcounter_from_here---------
-//enable: void EnableCoulombcounter(void);
-//disable: void DisableCOulombcounter(void);
-//stop: void StopCoulombcounter(void);
-//clear: void ClearCoulombcounter(void);
-//get charge data: uint32_t GetCoulombchargeData(void);
-//get discharge data: uint32_t GetCoulombdischargeData(void);
-//get coulomb val affter calculation: float GetCoulombData(void);
-//------------------------------------------
-void  AXP2101Component::EnableCoulombcounter(void)
-{
-    Write1Byte( 0xB8 , 0x80 );
-}
-
-void  AXP2101Component::DisableCoulombcounter(void)
-{
-    Write1Byte( 0xB8 , 0x00 );
-}
-
-void  AXP2101Component::StopCoulombcounter(void)
-{
-    Write1Byte( 0xB8 , 0xC0 );
-}
-
-void  AXP2101Component::ClearCoulombcounter(void)
-{
-    Write1Byte( 0xB8 , 0xA0 );
-}
-
-uint32_t AXP2101Component::GetCoulombchargeData(void)
-{
-    return Read32bit(0xB0);
-}
-
-uint32_t AXP2101Component::GetCoulombdischargeData(void)
-{
-    return Read32bit(0xB4);
-}
-
-float AXP2101Component::GetCoulombData(void)
-{
-
-  uint32_t coin = 0;
-  uint32_t coout = 0;
-
-  coin = GetCoulombchargeData();
-  coout = GetCoulombdischargeData();
-
-  //c = 65536 * current_LSB * (coin - coout) / 3600 / ADC rate
-  //Adc rate can be read from 84H ,change this variable if you change the ADC reate
-  float ccc = 65536 * 0.5 * (coin - coout) / 3600.0 / 25.0;
-  return ccc;
-
-}
-//----------coulomb_end_at_here----------
-
-uint16_t AXP2101Component::GetVbatData(void){
-
-    uint16_t vbat = 0;
-    uint8_t buf[2];
-    ReadBuff(0x78,2,buf);
-    vbat = ((buf[0] << 4) + buf[1]); // V
-    return vbat;
-}
-
-uint16_t AXP2101Component::GetVinData(void)
-{
-    uint16_t vin = 0;
-    uint8_t buf[2];
-    ReadBuff(0x56,2,buf);
-    vin = ((buf[0] << 4) + buf[1]); // V
-    return vin;
-}
-
-uint16_t AXP2101Component::GetIinData(void)
-{
-    uint16_t iin = 0;
-    uint8_t buf[2];
-    ReadBuff(0x58,2,buf);
-    iin = ((buf[0] << 4) + buf[1]);
-    return iin;
-}
-
-uint16_t AXP2101Component::GetVusbinData(void)
-{
-    uint16_t vin = 0;
-    uint8_t buf[2];
-    ReadBuff(0x5a,2,buf);
-    vin = ((buf[0] << 4) + buf[1]); // V
-    return vin;
-}
-
-uint16_t AXP2101Component::GetIusbinData(void)
-{
-    uint16_t iin = 0;
-    uint8_t buf[2];
-    ReadBuff(0x5C,2,buf);
-    iin = ((buf[0] << 4) + buf[1]);
-    return iin;
-}
-
-uint16_t AXP2101Component::GetIchargeData(void)
-{
-    uint16_t icharge = 0;
-    uint8_t buf[2];
-    ReadBuff(0x7A,2,buf);
-    icharge = ( buf[0] << 5 ) + buf[1] ;
-    return icharge;
-}
-
-uint16_t AXP2101Component::GetIdischargeData(void)
-{
-    uint16_t idischarge = 0;
-    uint8_t buf[2];
-    ReadBuff(0x7C,2,buf);
-    idischarge = ( buf[0] << 5 ) + buf[1] ;
-    return idischarge;
-}
-
-uint16_t AXP2101Component::GetTempData(void)
-{
-    uint16_t temp = 0;
-    uint8_t buf[2];
-    ReadBuff(0x5e,2,buf);
-    temp = ((buf[0] << 4) + buf[1]);
-    return temp;
-}
-
-uint32_t AXP2101Component::GetPowerbatData(void)
-{
-    uint32_t power = 0;
-    uint8_t buf[3];
-    ReadBuff(0x70,2,buf);
-    power = (buf[0] << 16) + (buf[1] << 8) + buf[2];
-    return power;
-}
-
-uint16_t AXP2101Component::GetVapsData(void)
-{
-    uint16_t vaps = 0;
-    uint8_t buf[2];
-    ReadBuff(0x7e,2,buf);
-    vaps = ((buf[0] << 4) + buf[1]);
-    return vaps;
-}
-
-void AXP2101Component::SetSleep(void)
-{
-    Write1Byte(0x31 , Read8bit(0x31) | ( 1 << 3)); // Power off voltag 3.0v
-    Write1Byte(0x90 , Read8bit(0x90) | 0x07); // GPIO1 floating
-    Write1Byte(0x82, 0x00); // Disable ADCs
-    Write1Byte(0x12, Read8bit(0x12) & 0xA1); // Disable all outputs but DCDC1
-}
-
-// -- sleep
-void AXP2101Component::DeepSleep(uint64_t time_in_us)
-{
-    SetSleep();
-    esp_sleep_enable_ext0_wakeup((gpio_num_t)37, 0 /* LOW */);
-    if (time_in_us > 0)
-    {
-        esp_sleep_enable_timer_wakeup(time_in_us);
-    }
-    else
-    {
-        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-    }
-    (time_in_us == 0) ? esp_deep_sleep_start() : esp_deep_sleep(time_in_us);
-}
-
-void AXP2101Component::LightSleep(uint64_t time_in_us)
-{
-    if (time_in_us > 0)
-    {
-        esp_sleep_enable_timer_wakeup(time_in_us);
-    }
-    else
-    {
-        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-    }
-    esp_light_sleep_start();
-}
-
-// 0 not press, 0x01 long press, 0x02 press
-uint8_t AXP2101Component::GetBtnPress()
-{
-    uint8_t state = Read8bit(0x46);
-    if(state)
-    {
-        Write1Byte( 0x46 , 0x03 );
-    }
-    return state;
-}
-
-uint8_t AXP2101Component::GetWarningLevel(void)
-{
-    return Read8bit(0x47) & 0x01;
-}
-
-float AXP2101Component::GetBatCurrent()
-{
-    float ADCLSB = 0.5;
-    uint16_t CurrentIn = Read13Bit( 0x7A );
-    uint16_t CurrentOut = Read13Bit( 0x7C );
-    return ( CurrentIn - CurrentOut ) * ADCLSB;
-}
-
-float AXP2101Component::GetVinVoltage()
-{
-    float ADCLSB = 1.7 / 1000.0;
-    uint16_t ReData = Read12Bit( 0x56 );
-    return ReData * ADCLSB;
-}
-
-float AXP2101Component::GetVinCurrent()
-{
-    float ADCLSB = 0.625;
-    uint16_t ReData = Read12Bit( 0x58 );
-    return ReData * ADCLSB;
-}
-
-float AXP2101Component::GetVBusVoltage()
-{
-    float ADCLSB = 1.7 / 1000.0;
-    uint16_t ReData = Read12Bit( 0x5A );
-    return ReData * ADCLSB;
-}
-
-float AXP2101Component::GetVBusCurrent()
-{
-    float ADCLSB = 0.375;
-    uint16_t ReData = Read12Bit( 0x5C );
-    return ReData * ADCLSB;
-}
-
-float AXP2101Component::GetTempInAXP2101()
-{
-    float ADCLSB = 0.1;
-    const float OFFSET_DEG_C = -144.7;
-    uint16_t ReData = Read12Bit( 0x5E );
-    return OFFSET_DEG_C + ReData * ADCLSB;
-}
-
-float AXP2101Component::GetBatPower()
-{
-    float VoltageLSB = 1.1;
-    float CurrentLCS = 0.5;
-    uint32_t ReData = Read24bit( 0x70 );
-    return  VoltageLSB * CurrentLCS * ReData/ 1000.0;
-}
-
-float AXP2101Component::GetBatChargeCurrent()
-{
-    float ADCLSB = 0.5;
-    uint16_t ReData = Read13Bit( 0x7A );
-    return ReData * ADCLSB;
-}
-
-float AXP2101Component::GetAPSVoltage()
-{
-    float ADCLSB = 1.4  / 1000.0;
-    uint16_t ReData = Read12Bit( 0x7E );
-    return ReData * ADCLSB;
-}
-
-float AXP2101Component::GetBatCoulombInput()
-{
-    uint32_t ReData = Read32bit( 0xB0 );
-    return ReData * 65536 * 0.5 / 3600 /25.0;
-}
-
-float AXP2101Component::GetBatCoulombOut()
-{
-    uint32_t ReData = Read32bit( 0xB4 );
-    return ReData * 65536 * 0.5 / 3600 /25.0;
-}
-
-void AXP2101Component::SetCoulombClear()
-{
-    Write1Byte(0xB8,0x20);
-}
-
-void AXP2101Component::SetLDO2( bool State )
-{
-    uint8_t buf = Read8bit(0x12);
-    if( State == true )
-    {
-        buf = (1<<2) | buf;
-    }
-    else
-    {
-        buf = ~(1<<2) & buf;
-    }
-    Write1Byte( 0x12 , buf );
-}
-
-void AXP2101Component::SetLDO3(bool State)
-{
-    uint8_t buf = Read8bit(0x12);
-    if( State == true )
-    {
-        buf = (1<<3) | buf;
-    }
-    else
-    {
-        buf = ~(1<<3) & buf;
-    }
-    Write1Byte( 0x12 , buf );
-}
-
-void AXP2101Component::SetChargeCurrent(uint8_t current)
-{
-    uint8_t buf = Read8bit(0x33);
-    buf = (buf & 0xf0) | (current & 0x07);
-    Write1Byte(0x33, buf);
-}
-
-void AXP2101Component::PowerOff()
-{
-    Write1Byte(0x32, Read8bit(0x32) | 0x80);
-}
-
-void AXP2101Component::SetAdcState(bool state)
-{
-    Write1Byte(0x82, state ? 0xff : 0x00);
-}
-
-std::string AXP2101Component::GetStartupReason() {
-  esp_reset_reason_t reset_reason = ::esp_reset_reason();
-  if (reset_reason == ESP_RST_DEEPSLEEP) {
-    esp_sleep_source_t wake_reason = esp_sleep_get_wakeup_cause();
-    if (wake_reason == ESP_SLEEP_WAKEUP_EXT0)
-      return "ESP_SLEEP_WAKEUP_EXT0";
-    if (wake_reason == ESP_SLEEP_WAKEUP_EXT1)
-      return "ESP_SLEEP_WAKEUP_EXT1";
-    if (wake_reason == ESP_SLEEP_WAKEUP_TIMER)
-      return "ESP_SLEEP_WAKEUP_TIMER";
-    if (wake_reason == ESP_SLEEP_WAKEUP_TOUCHPAD)
-      return "ESP_SLEEP_WAKEUP_TOUCHPAD";
-    if (wake_reason == ESP_SLEEP_WAKEUP_ULP)
-      return "ESP_SLEEP_WAKEUP_ULP";
-    if (wake_reason == ESP_SLEEP_WAKEUP_GPIO)
-      return "ESP_SLEEP_WAKEUP_GPIO";
-    if (wake_reason == ESP_SLEEP_WAKEUP_UART)
-      return "ESP_SLEEP_WAKEUP_UART";
-    return std::string{"WAKEUP_UNKNOWN_REASON"};
   }
 
-  if (reset_reason == ESP_RST_UNKNOWN)
-    return "ESP_RST_UNKNOWN";
-  if (reset_reason == ESP_RST_POWERON)
-    return "ESP_RST_POWERON";
-  if (reset_reason == ESP_RST_SW)
-    return "ESP_RST_SW";
-  if (reset_reason == ESP_RST_PANIC)
-    return "ESP_RST_PANIC";
-  if (reset_reason == ESP_RST_INT_WDT)
-    return "ESP_RST_INT_WDT";
-  if (reset_reason == ESP_RST_TASK_WDT)
-    return "ESP_RST_TASK_WDT";
-  if (reset_reason == ESP_RST_WDT)
-    return "ESP_RST_WDT";
-  if (reset_reason == ESP_RST_BROWNOUT)
-    return "ESP_RST_BROWNOUT";
-  if (reset_reason == ESP_RST_SDIO)
-    return "ESP_RST_SDIO";
-  return std::string{"RESET_UNKNOWN_REASON"};
+  if (this->batterycharging_bsensor_ != nullptr) {
+    const bool charging = this->is_charging_();
+    ESP_LOGD(TAG, "Got Battery Charging=%s", YESNO(charging));
+    this->batterycharging_bsensor_->publish_state(charging);
+  }
+
+  this->apply_brightness_();
 }
 
+void AXP2101Component::apply_brightness_() {
+  if (!this->pmu_ready_) {
+    return;
+  }
+
+  switch (this->model_) {
+    case AXP2101_M5CORE2: {
+      // No PWM output on the AXP2101: dim by programming the BLDO1 voltage
+      const uint16_t c_min_mv = 1800;
+      const uint16_t c_max_mv = 3300;
+      int16_t millivolts = -1;
+      if (this->brightness_ > 0.0f) {
+        millivolts = c_min_mv + static_cast<uint16_t>(this->brightness_ * (c_max_mv - c_min_mv));
+        millivolts = (millivolts / 100) * 100;
+      }
+
+      // Light transitions call this constantly, skip unchanged settings.
+      if (millivolts == this->curr_backlight_mv_) {
+        return;
+      }
+      this->curr_backlight_mv_ = millivolts;
+
+      if (millivolts < 0) {
+        ESP_LOGD(TAG, "Backlight off");
+        this->set_rail_state(AXP2101_RAIL_BLDO1, false);
+        break;
+      }
+
+      ESP_LOGD(TAG, "Backlight brightness=%.0f%% -> BLDO1 %d mV", this->brightness_ * 100.0f,
+               millivolts);
+      this->set_rail_voltage(AXP2101_RAIL_BLDO1, millivolts);
+      this->set_rail_state(AXP2101_RAIL_BLDO1, true);
+      break;
+    }
+  }
 }
+
+std::string AXP2101Component::get_startup_reason_() {
+#ifdef USE_ESP32
+  const esp_reset_reason_t reason = esp_reset_reason();
+  if (reason == ESP_RST_DEEPSLEEP) {
+    switch (esp_sleep_get_wakeup_cause()) {
+      case ESP_SLEEP_WAKEUP_EXT0:
+        return "ESP_SLEEP_WAKEUP_EXT0";
+      case ESP_SLEEP_WAKEUP_EXT1:
+        return "ESP_SLEEP_WAKEUP_EXT1";
+      case ESP_SLEEP_WAKEUP_TIMER:
+        return "ESP_SLEEP_WAKEUP_TIMER";
+      case ESP_SLEEP_WAKEUP_TOUCHPAD:
+        return "ESP_SLEEP_WAKEUP_TOUCHPAD";
+      case ESP_SLEEP_WAKEUP_ULP:
+        return "ESP_SLEEP_WAKEUP_ULP";
+      case ESP_SLEEP_WAKEUP_GPIO:
+        return "ESP_SLEEP_WAKEUP_GPIO";
+      case ESP_SLEEP_WAKEUP_UART:
+        return "ESP_SLEEP_WAKEUP_UART";
+      default:
+        return "WAKEUP_UNKNOWN_REASON";
+    }
+  }
+
+  switch (reason) {
+    case ESP_RST_UNKNOWN:
+      return "ESP_RST_UNKNOWN";
+    case ESP_RST_POWERON:
+      return "ESP_RST_POWERON";
+    case ESP_RST_EXT:
+      return "ESP_RST_EXT";
+    case ESP_RST_SW:
+      return "ESP_RST_SW";
+    case ESP_RST_PANIC:
+      return "ESP_RST_PANIC";
+    case ESP_RST_INT_WDT:
+      return "ESP_RST_INT_WDT";
+    case ESP_RST_TASK_WDT:
+      return "ESP_RST_TASK_WDT";
+    case ESP_RST_WDT:
+      return "ESP_RST_WDT";
+    case ESP_RST_BROWNOUT:
+      return "ESP_RST_BROWNOUT";
+    case ESP_RST_SDIO:
+      return "ESP_RST_SDIO";
+    default:
+      return "RESET_UNKNOWN_REASON";
+  }
+#else
+  return "RESET_UNKNOWN_REASON";
+#endif
 }
+
+}  // namespace axp2101
+}  // namespace esphome
