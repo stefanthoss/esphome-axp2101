@@ -36,7 +36,7 @@ psram:
   mode: quad
   speed: 80MHz
 
-# Pins from the CoreS3 schematic; this config has not been run on a CoreS3.
+# Pins from the schematic; this config has not been run on hardware.
 # No miso_pin: GPIO35 is the shared MISO/SD line and doubles as the DC pin of
 # the display, so only the SD card would need it.
 spi:
@@ -50,8 +50,8 @@ i2c:
     scan: true
 
 sensor:
-  # The battery calibration of model M5CORE2 is the only one available and has
-  # not been checked against a CoreS3 battery.
+  # Not run on hardware: model M5CORE2 programs the rails with the defaults of another
+  # board, so read the boot dump before switching anything on.
   - platform: axp2101
     id: axp
     model: M5CORE2
