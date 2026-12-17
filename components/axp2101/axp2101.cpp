@@ -20,6 +20,7 @@ static const uint8_t REG_IC_TYPE = 0x03;
 static const uint8_t REG_INPUT_VOL_LIMIT = 0x15;
 static const uint8_t REG_INPUT_CUR_LIMIT = 0x16;
 static const uint8_t REG_CHARGE_CTRL = 0x18;
+static const uint8_t REG_DC_OVP_UVP_CTRL = 0x23;
 static const uint8_t REG_VOFF_SET = 0x24;
 static const uint8_t REG_PEKEY_CTRL = 0x27;
 static const uint8_t REG_ADC_CTRL = 0x30;
@@ -256,10 +257,11 @@ bool AXP2101Component::is_charging_() {
   return (this->read_reg_(REG_STATUS2) >> 5) == 0x01;
 }
 
-// M5Stack Core2 V1.1 rail defaults, matching what M5Stack's own firmware programs.
-// state: 1 enable, -1 disable, 0 leave as the PMIC came up. ALDO3 (speaker amplifier)
-// and DLDO1 (vibration motor) are parked: the PMIC keeps its outputs across a restart
-// and a powered amplifier hisses while its input floats.
+// M5Stack Core2 V1.1 rail defaults. state: 1 enable, -1 disable, 0 leave as the PMIC
+// came up. ALDO3 (speaker amplifier) and DLDO1 (vibration motor) are parked: the PMIC
+// keeps its outputs across a restart and a powered amplifier hisses while its input
+// floats. DLDO1 keeps the 500 mV M5Stack's firmware runs the motor at; the switch's
+// `voltage` raises it.
 struct BoardRailSetting {
   AXP2101Rail rail;
   uint16_t voltage_mv;
@@ -278,7 +280,7 @@ static const BoardRailSetting CORE2_RAILS[] = {
     {AXP2101_RAIL_ALDO4, 3300, 1},
     {AXP2101_RAIL_BLDO1, 3300, 1},
     {AXP2101_RAIL_BLDO2, 3300, 1},
-    {AXP2101_RAIL_DLDO1, 3300, -1},
+    {AXP2101_RAIL_DLDO1, 500, -1},
     {AXP2101_RAIL_DLDO2, 0, 0},
     {AXP2101_RAIL_CPUSLDO, 1000, 1},
 };
@@ -333,6 +335,11 @@ void AXP2101Component::setup() {
   this->set_sys_power_down_voltage_(2600);
   const uint16_t voff_mv = 2600 + (this->read_reg_(REG_VOFF_SET) & 0x07) * 100;
   ESP_LOGCONFIG(TAG, "VSYS shutdown voltage: %u mV", voff_mv);
+
+  // A DCDC output dipping below 85 % - an inrush, or the switch-over between battery and
+  // VBUS - would otherwise shut the PMIC off until the power key is held. Let the ESP32
+  // brown out and restart instead, over-voltage protection stays on.
+  this->update_reg_(REG_DC_OVP_UVP_CTRL, 0x1F, 0x00);
 
   // PEKEY: 128 ms press powers on, 4 s press powers off
   this->update_reg_(REG_PEKEY_CTRL, 0x0F, 0x00);
